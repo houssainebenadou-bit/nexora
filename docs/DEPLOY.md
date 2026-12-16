@@ -67,10 +67,12 @@ same file sets listed at the end of this document).
 ## Step 2 — Create the API Vercel project
 
 1. New Vercel project, framework preset **Other**, **Root Directory
-   `apps/api`**, Node.js version **20.x** (project settings).
+   `apps/api`**, Node.js version **22.x** (project settings).
    `apps/api/vercel.json` already sets the install command
    (`npm ci --include=dev` — devDependencies are required: Nest CLI,
    TypeScript, Prisma CLI, ts-node for the seed), the build command
+   (`bash scripts/vercel-build.sh` — the migrate/seed logic lives in
+   that script because Vercel caps buildCommand at 256 characters)
    and the function config; do not override them in the dashboard.
 2. Set **all** of these environment variables (Production; add to
    Preview too if you deploy previews):
@@ -148,7 +150,7 @@ any future schema change if you keep `DIRECT_URL` out of Vercel.
 ## Step 3 — Create the web Vercel project
 
 1. New Vercel project, framework preset **Next.js**, **Root Directory
-   `apps/web`**, Node.js **20.x**. `apps/web/vercel.json` pins the
+   `apps/web`**, Node.js **22.x**. `apps/web/vercel.json` pins the
    framework and install/build commands (`npm ci --include=dev`,
    `npm run build`); `output: 'standalone'` in `next.config.js` is
    for Docker and is harmless on Vercel.

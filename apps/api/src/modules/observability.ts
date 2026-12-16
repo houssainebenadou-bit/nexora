@@ -6,6 +6,8 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import { randomUUID, timingSafeEqual } from 'crypto';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 
 /**
  * Observability (v0.6.0 item 3): structured JSON request logs, request
@@ -119,8 +121,45 @@ export class MetricsRegistry {
 
 export const metrics = new MetricsRegistry();
 
+let cachedPackageVersion: string | null = null;
+
+/**
+ * Version reported by /api/health and /api/metrics.
+ *
+ * APP_VERSION / npm_package_version win when set, but neither exists
+ * in the Vercel serverless runtime (the function is not started via
+ * npm), which used to make the live health endpoint report
+ * "unknown". Fall back to this package's own package.json, resolved
+ * relative to this file so it works from src/modules (ts-jest /
+ * ts-node), dist/modules (nest build) and the traced serverless
+ * bundle (src/modules under the project root). The package name is
+ * checked so a stray parent package.json is never misreported.
+ * The file read is cached after the first successful lookup.
+ */
 export function apiVersion(): string {
-  return process.env.APP_VERSION || process.env.npm_package_version || 'unknown';
+  const fromEnv = process.env.APP_VERSION || process.env.npm_package_version;
+  if (fromEnv) return fromEnv;
+  if (cachedPackageVersion) return cachedPackageVersion;
+  const candidates = [
+    join(__dirname, '..', '..', 'package.json'),
+    join(__dirname, '..', '..', '..', 'package.json'),
+    join(process.cwd(), 'package.json'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      const pkg = JSON.parse(readFileSync(candidate, 'utf8')) as {
+        name?: unknown;
+        version?: unknown;
+      };
+      if (pkg.name === '@nexora/api' && typeof pkg.version === 'string') {
+        cachedPackageVersion = pkg.version;
+        return cachedPackageVersion;
+      }
+    } catch {
+      // Missing/unreadable candidate: try the next location.
+    }
+  }
+  return 'unknown';
 }
 
 /* ------------------------------------------------------------ metrics auth */

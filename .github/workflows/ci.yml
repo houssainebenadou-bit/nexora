@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: apps/api/package-lock.json
       - run: npm ci
@@ -55,15 +55,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
       - run: npm ci
-      # Web audit is report-only for now: framework advisories on the
-      # pinned Next 14 line may only be fixable by a major upgrade,
-      # which must be a deliberate, tested change — not a red CI
-      # surprise. Flip to failing once the web tree is clean.
-      # The output is still printed on every run; do not ignore it.
+      # Web audit is report-only for now. The Next 16 / React 19
+      # upgrade (v0.6.1) should clear the old Next 14 advisories;
+      # flip this to failing once a CI run proves the web tree is
+      # clean. The output is still printed on every run; do not
+      # ignore it.
       - run: npm audit --audit-level=high
         continue-on-error: true
       - run: npm run build

@@ -3,11 +3,14 @@ import { HttpException, HttpStatus } from '@nestjs/common';
 import {
   MetricsRegistry,
   ObservabilityExceptionFilter,
+  apiVersion,
   metricsAuth,
   observabilityMiddleware,
   resolveRequestId,
   safePath,
 } from './observability';
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const apiPackage = require('../../package.json') as { version: string };
 
 function fakeRes() {
   const listeners: Record<string, () => void> = {};
@@ -41,6 +44,22 @@ describe('observability helpers', () => {
     expect(resolveRequestId('bad id with spaces')).not.toBe('bad id with spaces');
     expect(resolveRequestId(undefined)).toMatch(/^[0-9a-f-]{36}$/);
     expect(resolveRequestId('x'.repeat(200))).not.toBe('x'.repeat(200));
+  });
+
+  it('reports the package version when no version env is set (serverless)', () => {
+    const savedApp = process.env.APP_VERSION;
+    const savedNpm = process.env.npm_package_version;
+    delete process.env.APP_VERSION;
+    delete process.env.npm_package_version;
+    try {
+      // Regression: the live /api/health used to report "unknown"
+      // because the serverless runtime sets neither env variable.
+      expect(apiVersion()).toBe(apiPackage.version);
+      expect(apiVersion()).not.toBe('unknown');
+    } finally {
+      if (savedApp !== undefined) process.env.APP_VERSION = savedApp;
+      if (savedNpm !== undefined) process.env.npm_package_version = savedNpm;
+    }
   });
 
   it('strips query strings from logged paths', () => {

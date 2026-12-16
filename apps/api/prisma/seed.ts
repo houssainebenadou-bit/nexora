@@ -818,23 +818,27 @@ async function main() {
     }
   }
 
-  // One demo promo code (v0.6), idempotent by code and never
-  // overwritten on re-seed (an edited/deactivated code stays as-is).
-  const existingPromo = await prisma.promoCode.findFirst({
-    where: { organizationId: org.id, code: 'BIENVENUE10' },
-    select: { id: true },
+  // One demo promo code (v0.6). Upsert on the unique
+  // (organizationId, code) pair with an empty update: created when
+  // missing (including on databases seeded before promos existed),
+  // never duplicated and never overwritten on re-seed (an
+  // edited/deactivated code stays as-is).
+  const demoPromo = await prisma.promoCode.upsert({
+    where: {
+      organizationId_code: { organizationId: org.id, code: 'BIENVENUE10' },
+    },
+    update: {},
+    create: {
+      organizationId: org.id,
+      code: 'BIENVENUE10',
+      type: 'PERCENT',
+      value: '10.00',
+      active: true,
+    },
   });
-  if (!existingPromo) {
-    await prisma.promoCode.create({
-      data: {
-        organizationId: org.id,
-        code: 'BIENVENUE10',
-        type: 'PERCENT',
-        value: '10.00',
-        active: true,
-      },
-    });
-  }
+  console.log(
+    `Demo seed: promo ${demoPromo.code} present for organization ${org.slug}.`,
+  );
 
   // Fictional demo employees (v0.6 HR/payroll), idempotent by email
   // within the demo org; existing rows (including demo edits to

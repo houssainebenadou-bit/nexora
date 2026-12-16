@@ -1,5 +1,4 @@
-// pdfkit is CommonJS and tsconfig has no esModuleInterop.
-import PDFDocument = require('pdfkit');
+import { loadPdfDocument } from './pdfkit-loader';
 
 /**
  * Invoice PDF rendering (pdfkit, built-in Helvetica — no font files to
@@ -77,11 +76,12 @@ function formatDate(value: Date | string): string {
     : date.toISOString().slice(0, 10);
 }
 
-export function generateInvoicePdf(
+export async function generateInvoicePdf(
   invoice: InvoicePdfData,
   locale: 'fr' | 'en' = 'fr',
 ): Promise<Buffer> {
   const labels = LABELS[locale] ?? LABELS.fr;
+  const PDFDocument = await loadPdfDocument();
   const org = invoice.orgSnapshot ?? {};
   const customer = invoice.customerSnapshot ?? {};
 

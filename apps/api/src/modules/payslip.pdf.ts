@@ -1,5 +1,4 @@
-// pdfkit is CommonJS and tsconfig has no esModuleInterop.
-import PDFDocument = require('pdfkit');
+import { loadPdfDocument } from './pdfkit-loader';
 import { sanitizePdfText } from './invoices.pdf';
 
 /**
@@ -94,11 +93,12 @@ function centsString(value: unknown): string | null {
     : null;
 }
 
-export function generatePayslipPdf(
+export async function generatePayslipPdf(
   payslip: PayslipPdfData,
   locale: 'fr' | 'en' = 'fr',
 ): Promise<Buffer> {
   const labels = LABELS[locale] ?? LABELS.fr;
+  const PDFDocument = await loadPdfDocument();
   const org = payslip.organization ?? {};
   const breakdown = payslip.breakdown ?? {};
   const monthName =
