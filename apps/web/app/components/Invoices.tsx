@@ -332,6 +332,9 @@ export default function Invoices(props: SectionProps) {
                                     <th className="num">{d.common.quantity}</th>
                                     <th className="num">{d.invoices.unitPriceHt}</th>
                                     <th className="num">{d.inventory.taxRate}</th>
+                                    {(shown.discountHt ?? 0) > 0 ? (
+                                      <th className="num">{d.invoices.discount}</th>
+                                    ) : null}
                                     <th className="num">{d.invoices.lineHt}</th>
                                     <th className="num">{d.invoices.lineTva}</th>
                                     <th className="num">{d.invoices.lineTtc}</th>
@@ -345,6 +348,13 @@ export default function Invoices(props: SectionProps) {
                                       <td className="num">{formatNumber(locale, l.quantity)}</td>
                                       <td className="num">{formatMoney(locale, l.unitPrice)}</td>
                                       <td className="num">{formatNumber(locale, l.taxRate)} %</td>
+                                      {(shown.discountHt ?? 0) > 0 ? (
+                                        <td className="num">
+                                          {(l.discountHt ?? 0) > 0
+                                            ? `-${formatMoney(locale, l.discountHt)}`
+                                            : "—"}
+                                        </td>
+                                      ) : null}
                                       <td className="num">{formatMoney(locale, l.lineHt)}</td>
                                       <td className="num">{formatMoney(locale, l.lineTva)}</td>
                                       <td className="num">{formatMoney(locale, l.lineTtc)}</td>
@@ -354,6 +364,29 @@ export default function Invoices(props: SectionProps) {
                               </table>
                             )}
                             <div className="invoice-totals">
+                              {(shown.discountHt ?? 0) > 0 ? (
+                                <>
+                                  <span>
+                                    {d.invoices.grossHt} :{" "}
+                                    <strong>
+                                      {formatMoney(
+                                        locale,
+                                        shown.subtotalHt + (shown.discountHt ?? 0),
+                                      )}
+                                    </strong>
+                                  </span>
+                                  <span>
+                                    {d.invoices.discount}
+                                    {shown.discountLabel
+                                      ? ` (${shown.discountLabel})`
+                                      : ""}{" "}
+                                    :{" "}
+                                    <strong>
+                                      -{formatMoney(locale, shown.discountHt)}
+                                    </strong>
+                                  </span>
+                                </>
+                              ) : null}
                               <span>
                                 {d.invoices.subtotalHt} :{" "}
                                 <strong>{formatMoney(locale, shown.subtotalHt)}</strong>

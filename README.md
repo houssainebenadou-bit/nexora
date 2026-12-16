@@ -4,7 +4,8 @@ NEXORA is a multi-organization enterprise operations platform: multi-warehouse
 inventory, procurement, customers and sales orders with atomic stock handling,
 Moroccan invoicing (HT/TVA/TTC, PDF), delivery notes, customer returns
 with credit notes, lot/expiry tracking (FEFO), expenses and treasury,
-margin reporting, customer 360 pages, full offline selling with sync,
+margin reporting, customer 360 pages, HR & Moroccan payroll, promo codes
+and customer pricing, full offline selling with sync,
 smart alerts, an audit
 log, full organization backup/restore, role-based access control, CSV
 import/export, an installable French/English dark PWA, and an optional
@@ -12,12 +13,35 @@ Gemini-powered AI copilot that answers from your own operational data.
 It runs as a Docker Compose stack (PostgreSQL + NestJS API + Next.js web +
 FastAPI AI service) and is MIT-licensed.
 
+**Version:** 0.6.0
+
+**Live demo:** https://nexora-demo-omega.vercel.app — fictional demo data,
+use the demo-account fill button on the login screen. Free-tier hosting,
+so the first load can take a few seconds.
+
+## Screenshots
+
+<!-- TODO (v0.6.0): real captures pending — see docs/screenshots/README.md
+     for the 2-minute capture steps. Uncomment once the PNGs exist:
+![NEXORA login](docs/screenshots/login.png)
+![NEXORA dashboard](docs/screenshots/dashboard.png)
+-->
+_Login and dashboard screenshots of the live demo are pending capture
+(instructions in [docs/screenshots/README.md](docs/screenshots/README.md));
+the live demo above shows the real UI in the meantime._
+
 ## Features
 
 - **Auth, RBAC, multi-organization tenancy** — registration/login,
   short-lived access tokens, rotating refresh token in an httpOnly cookie,
   scrypt password hashing, role-based permissions enforced server-side, and
-  every query scoped to the caller's organization.
+  every query scoped to the caller's organization. Password reset and
+  email verification via single-use hashed tokens (SMTP env; without a
+  mail provider, dev logs the link and production honestly reports
+  sending as unconfigured — login is never blocked while unverified).
+  Login/register/AI rate limits are DB-backed and shared across instances.
+  Account page: export my data (JSON) and delete my account (sole-owner
+  protections).
 - **Multi-warehouse inventory** — products with categories, reorder levels,
   cost price, TVA rate and archiving; stock levels per warehouse (product
   total always equals the sum of levels), transfers, stock counts with
@@ -66,6 +90,23 @@ FastAPI AI service) and is MIT-licensed.
   IndexedDB (never tokens), queues order creation (idempotency-keyed) and
   stock movements while offline, and syncs automatically on reconnect with
   conflicts surfaced as actionable errors.
+- **HR & payroll** — employees, attendance, leave requests, monthly
+  Moroccan payroll (CNSS 4.48% capped, AMO 2.26%, IR LF2025-style
+  brackets, dependents allowance, absence proration) with FR/EN payslip
+  PDFs, and employee documents (2 MB DB-blob storage behind an
+  abstraction). Salary data is MEMBER+ to read, ADMIN+ to manage;
+  VIEWER never sees it.
+- **Discounts** — promo codes (%/fixed HT, validity window, usage caps,
+  optional customer restriction, atomic claim) and standing customer
+  discount %, applied HT with TVA on the discounted lines; invoices,
+  credit notes, margin and treasury all net of discount.
+- **Observability & backups** — structured JSON request logs with
+  request IDs (no bodies/secrets), token-guarded `/api/metrics`,
+  detailed `/api/health`, k6 load-test script, Dependabot + CI
+  `npm audit`, and pg_dump backup/restore scripts with a scheduled
+  GitHub Actions template (see docs/DEPLOY.md). PostgreSQL RLS
+  policies ship as a second isolation layer — see docs/RLS.md for the
+  honest enforcement state and remaining ops steps.
 - **Sales orders** — creating an order deducts stock atomically and
   idempotently (one transaction, price snapshots, server-computed totals):
   a retried request never double-decrements stock, insufficient stock
@@ -140,7 +181,8 @@ minutes. Then:
 
 - **Web:** http://localhost:3000
 - **API:** http://localhost:4000/api (health: `/api/health`)
-- **AI service health:** http://localhost:8000/health
+- **AI service health:** http://localhost:8000/health (published on
+  `127.0.0.1` only — the API reaches it over the internal Compose network)
 
 **Demo login (local demo only):** `demo@nexora.local` / `Demo1234!` —
 seeded only when `SEED_DEMO=true`. Never enable the demo seed, and never
@@ -185,7 +227,7 @@ All variables are documented in `.env.example`; copy it to `.env` and edit.
 | Variable | Used by | Purpose |
 | --- | --- | --- |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | db | PostgreSQL credentials (Compose). Change the password outside local dev. |
-| `DB_PORT` / `WEB_PORT` / `API_PORT` / `AI_PORT` | Compose | Host ports (defaults 5432 / 3000 / 4000 / 8000). |
+| `DB_PORT` / `WEB_PORT` / `API_PORT` / `AI_PORT` | Compose | Host ports (defaults 5432 / 3000 / 4000 / 8000; `AI_PORT` binds `127.0.0.1` only). |
 | `DATABASE_URL` | API | PostgreSQL connection string (set automatically under Compose; Neon pooled URL for the live demo). |
 | `DIRECT_URL` | API | Direct (non-pooled) PostgreSQL URL for Prisma migrations (live demo/Neon; same as `DATABASE_URL` locally). |
 | `NEXT_PUBLIC_API_URL` | Web (build time) | Browser-facing API base URL, e.g. `http://localhost:4000/api`. |
@@ -195,7 +237,8 @@ All variables are documented in `.env.example`; copy it to `.env` and edit.
 | `COOKIE_SECURE` | API | `true` behind HTTPS: refresh cookie becomes `SameSite=None; Secure` (required cross-site, e.g. Vercel demo); locally `SameSite=Lax`. |
 | `AI_MODE` | API | `relay` (default, via FastAPI service) or `direct` (API calls Gemini itself; live demo). |
 | `AI_SERVICE_URL` | API | Base URL of the AI service in relay mode (Compose service name by default). |
-| `AI_INTERNAL_TOKEN` | API, AI | Shared secret the API sends as `X-Internal-Token`; AI service rejects calls without it when set. |
+| `AI_INTERNAL_TOKEN` | API, AI | Shared secret the API sends as `X-Internal-Token`. **Required (≥ 16 chars) when the AI service has a `GEMINI_API_KEY`** — without a usable token it fails closed (health `misconfigured`, copilot `503`) instead of spending quota unauthenticated. |
+| `TRUST_PROXY` | API | `true` only behind your own reverse proxy: auth rate limiting then uses `X-Forwarded-For`'s first hop (automatic on Vercel). Never enable when clients reach the API directly. |
 | `GEMINI_API_KEY` | AI service (relay) or API (direct) | Enables the copilot. Never expose it to the browser or commit it. |
 | `GEMINI_MODEL` | AI service / API | Primary model (default `gemini-3.5-flash-lite`). |
 | `GEMINI_FALLBACK_MODELS` | AI service | Comma-separated fallbacks tried on 404/503 (default `gemini-2.5-flash-lite,gemini-2.5-flash`). 429 is not retried, to avoid burning shared quota. |
@@ -255,9 +298,10 @@ require a valid access token and are scoped to the caller's organization.
 CSV export (products, movements, orders) is generated in the browser from
 API data; only import goes through the API.
 
-The AI service itself exposes `GET /health` (reports `gemini` or
-`not_configured`) and `POST /copilot/answer`, the latter intended for the
-API only (guarded by `AI_INTERNAL_TOKEN` when set).
+The AI service itself exposes `GET /health` (reports `gemini`,
+`not_configured`, or `misconfigured` when a Gemini key is set without a
+usable `AI_INTERNAL_TOKEN`) and `POST /copilot/answer`, the latter intended
+for the API only and fail-closed without the token.
 
 ## Roles & permissions
 
@@ -289,9 +333,16 @@ API only (guarded by `AI_INTERNAL_TOKEN` when set).
 - **Tenant isolation** is enforced in every query: data from another
   organization is never returned, and cross-tenant ids look like missing
   records.
-- The copilot endpoint is **rate-limited**; the AI service requires the
-  `AI_INTERNAL_TOKEN` shared secret when configured, caps summary size, and
-  treats the summary/question as data, not instructions.
+- **Auth endpoints are rate-limited**: login 10 attempts/15 min per
+  IP+email (30/IP, 20/email), register 5/hour per IP (3/email), `429`
+  with `Retry-After`. Counters are in-memory per API instance (see
+  Honest limits).
+- The copilot endpoint is **rate-limited** (10 questions/min/user, counted
+  in PostgreSQL so the limit holds across API instances); the AI service
+  requires the `AI_INTERNAL_TOKEN` shared secret whenever a Gemini key is
+  configured (fail-closed `503` otherwise), is published on localhost only
+  under Compose, caps summary size, and treats the summary/question as
+  data, not instructions.
 - Before any real deployment: set a strong random `JWT_SECRET`, change
   `POSTGRES_PASSWORD`, set `SEED_DEMO=false` (and delete the demo user if it
   was ever seeded), set `AI_INTERNAL_TOKEN`, enable `COOKIE_SECURE` behind
@@ -316,22 +367,44 @@ and on pull requests.
 
 NEXORA is a solid foundation, not a finished ERP:
 
-- **No password reset and no email verification yet** (needs a mail
-  provider decision).
-- **Rate limiting is in-memory** — correct for a single API instance; use a
-  shared store before scaling out. Other single-instance assumptions apply
-  similarly.
+- **Email needs a provider**: password reset/verification exist, but
+  sending requires SMTP env vars; the live demo has none configured, so
+  no mail is sent there (and no token is ever logged in production).
+- **RLS is not yet enforcing** in the demo deployment: policies exist,
+  but the app connects as table owner (bypasses RLS) and the policy is
+  permissive when `app.current_org_id` is unset. docs/RLS.md lists the
+  exact steps (non-owner role + per-transaction setting) to enforce it.
+- **Payroll is an LF2025-style approximation** (employee shares only;
+  no employer charges, seniority bonus, overtime or CIMR) and mid-month
+  hire/end is not prorated. Verify with an accountant before real use.
 - **AI answers are only as good as the summary** the API builds: the
   copilot cannot see data outside that summary and will say so rather than
   guess.
-- HR/payroll, demand forecasting and document retrieval for the copilot are
+- Demand forecasting depth and document retrieval for the copilot are
   on the roadmap, not in this version — see `docs/ROADMAP.md`.
-- Backup is an application-level JSON export/import; it does not replace
-  PostgreSQL backups for a real deployment.
+- Backup is an application-level JSON export/import plus pg_dump
+  scripts/workflow template; neither replaces tested PostgreSQL
+  backup/restore drills for a real deployment. Employee document
+  blobs are exported as metadata only and must be re-uploaded after
+  a JSON restore.
 - PWA install/offline behaviour needs HTTPS (or localhost) and a real
-  browser; the offline mode shows a fallback page, it does not queue writes.
-- Production hardening (observability, load tests, RLS) is still to do
-  before trusting it with a real business.
+  browser. Offline mode **does** queue writes — order creation
+  (idempotency-keyed) and stock movements — and syncs on reconnect
+  (see Features); what it cannot do is verify stock/prices against
+  the server while offline, so a queued order can still be rejected
+  at sync time (surfaced as an actionable failed item, never dropped
+  silently). The web app has no automated test runner yet, so the
+  queue is verified manually: sign in online once (catalogue caches),
+  go offline (devtools → Network → Offline), create an order and a
+  stock movement (both appear as queued), reload (queue survives),
+  go back online (both sync, stock reflects them exactly once);
+  then repeat with an order exceeding available stock and confirm it
+  lands as a failed item with the server message, retryable/discardable.
+- Production hardening is in progress: structured logs, a
+  token-guarded metrics endpoint, k6 load tests, Dependabot/audit CI
+  and DB backup automation landed in v0.6.0; RLS policies exist but
+  are **not yet enforcing** (owner-role + permissive-unset policy —
+  see `docs/RLS.md`) until the ops steps there are done.
 
 ## Documentation
 

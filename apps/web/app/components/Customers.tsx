@@ -12,9 +12,16 @@ interface CustomerForm {
   email: string;
   phone: string;
   address: string;
+  discountPercent: string;
 }
 
-const EMPTY_FORM: CustomerForm = { name: "", email: "", phone: "", address: "" };
+const EMPTY_FORM: CustomerForm = {
+  name: "",
+  email: "",
+  phone: "",
+  address: "",
+  discountPercent: "",
+};
 
 export default function Customers(
   props: SectionProps & { initialCustomerId?: string | null },
@@ -75,6 +82,8 @@ export default function Customers(
       email: c.email ?? "",
       phone: c.phone ?? "",
       address: c.address ?? "",
+      discountPercent:
+        (c.discountPercent ?? 0) > 0 ? String(c.discountPercent) : "",
     });
     setFormError(null);
     setFormOpen(true);
@@ -90,6 +99,12 @@ export default function Customers(
       email: form.email.trim() || undefined,
       phone: form.phone.trim() || undefined,
       address: form.address.trim() || undefined,
+      // Standing pricing is ADMIN+ server-side; MEMBER creates omit it.
+      discountPercent: manage
+        ? form.discountPercent.trim() === ""
+          ? 0
+          : Number(form.discountPercent)
+        : undefined,
     };
     try {
       if (editing) {
@@ -209,6 +224,25 @@ export default function Customers(
                   onChange={(e) => setForm({ ...form, address: e.target.value })}
                 />
               </Field>
+              {manage ? (
+                <Field
+                  label={d.customers.discountPercent}
+                  hint={d.customers.discountPercentHint}
+                >
+                  <input
+                    className="input"
+                    type="number"
+                    min="0"
+                    max="90"
+                    step="0.01"
+                    value={form.discountPercent}
+                    onChange={(e) =>
+                      setForm({ ...form, discountPercent: e.target.value })
+                    }
+                    placeholder="0"
+                  />
+                </Field>
+              ) : null}
             </div>
             <div className="form-actions">
               <button
@@ -238,6 +272,7 @@ export default function Customers(
                   <th>{d.common.name}</th>
                   <th>{d.common.email}</th>
                   <th>{d.common.phone}</th>
+                  <th className="num">{d.customers.discountPercent}</th>
                   <th className="num">{d.customers.orderCount}</th>
                   <th className="num">{d.customers.totalSpent}</th>
                   <th>{d.common.status}</th>
@@ -259,6 +294,13 @@ export default function Customers(
                     </td>
                     <td>{c.email ?? "—"}</td>
                     <td>{c.phone ?? "—"}</td>
+                    <td className="num">
+                      {(c.discountPercent ?? 0) > 0 ? (
+                        <Badge tone="gold">-{c.discountPercent}%</Badge>
+                      ) : (
+                        "—"
+                      )}
+                    </td>
                     <td className="num">{formatNumber(locale, c.orderCount)}</td>
                     <td className="num">{formatMoney(locale, c.totalSpent)}</td>
                     <td>

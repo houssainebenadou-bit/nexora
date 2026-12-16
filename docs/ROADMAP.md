@@ -17,7 +17,7 @@
   cross-tenant ids are indistinguishable from missing records.
 - Demo organization/user seeded only when `SEED_DEMO=true`.
 
-Still open from this milestone: password reset and email verification flows.
+Password reset and email verification delivered in v0.6.0 (SMTP env).
 
 ## Milestone 2 — Inventory & commercial operations ✅ delivered (v0.2.0)
 
@@ -85,11 +85,25 @@ Still open from this milestone: password reset and email verification flows.
   lots, dormant products) with grounded Gemini synthesis in FR/EN/Darija,
   figure chips and suggested questions; relay parity.
 
+## Milestone 7 — Security, HR, discounts, hardening ✅ delivered (v0.6.0)
+
+- **Account completeness**: password reset + email verification
+  (single-use hashed tokens, SMTP mailer, honest unconfigured state),
+  DB-backed auth rate limiting shared across instances, account data
+  export/delete with sole-owner protections.
+- **HR & payroll**: employees, attendance, leave, Moroccan payroll
+  (CNSS/AMO/IR LF2025-style) with payslip PDFs, employee documents.
+- **Discounts**: promo codes + customer pricing, TVA-correct,
+  netted through invoices/returns/margin/treasury.
+- **Hardening**: structured logs + request IDs, token-guarded metrics,
+  k6 load tests, Dependabot + CI npm audit, pg_dump backup scripts +
+  scheduled workflow template, RLS policies as second isolation layer
+  (enforcement steps in docs/RLS.md — not yet enforcing on the demo).
+
 ## Next — remaining work
 
 ### Operations modules
 
-- **HR**: employees, leave, payroll basics.
 - **Finance depth**: payment tracking beyond invoice paid flag, bank
   reconciliation.
 
@@ -102,18 +116,16 @@ Still open from this milestone: password reset and email verification flows.
 
 ### Account & platform completeness
 
-- **Password reset + email verification** (needs a mail provider decision).
-- PostgreSQL Row-Level Security as a second isolation layer under the
-  application-level tenant scoping.
+- Configure a real SMTP provider on the live demo (flows exist).
+- Enforce RLS: non-owner DB role + per-transaction
+  `app.current_org_id` adoption across services (docs/RLS.md).
 
 ### Production hardening
 
-- PostgreSQL backup/restore drills (application JSON backup exists; it is
-  not a substitute).
-- Observability: structured logs, metrics, tracing, alerts.
-- Load tests and concurrency tests against a real database (including
-  cross-tenant denial and concurrent stock changes).
-- Move rate limiting out of memory (shared store) before running more than
-  one API instance.
+- PostgreSQL backup/restore drills against a real database (scripts and
+  workflow exist; drills do not).
+- Tracing/alerts on top of structured logs + metrics.
+- Concurrency tests against a real database (k6 script exists;
+  cross-tenant denial and concurrent stock changes still to run).
 - Staging/production environments, deployment runbooks, threat model and
   security review.

@@ -83,12 +83,20 @@ async function main() {
       email: 'demo@nexora.local',
       passwordHash: await hashPassword('Demo1234!'),
       lastOrganizationId: org.id,
+      // Demo account is seeded verified so verification-gated actions
+      // work out of the box in the local demo.
+      emailVerifiedAt: new Date(),
     },
   });
-  if (!demoUser.lastOrganizationId) {
+  // Backfill once for demo users created by older seeds; an already
+  // verified timestamp is never overwritten.
+  const demoUserPatch: { lastOrganizationId?: string; emailVerifiedAt?: Date } = {};
+  if (!demoUser.lastOrganizationId) demoUserPatch.lastOrganizationId = org.id;
+  if (!demoUser.emailVerifiedAt) demoUserPatch.emailVerifiedAt = new Date();
+  if (Object.keys(demoUserPatch).length > 0) {
     await prisma.user.update({
       where: { id: demoUser.id },
-      data: { lastOrganizationId: org.id },
+      data: demoUserPatch,
     });
   }
   await prisma.membership.upsert({
@@ -805,6 +813,105 @@ async function main() {
           date: new Date(Date.now() - spec.daysAgo * 24 * 60 * 60 * 1000),
           paymentMethod: spec.paymentMethod,
           createdById: demoUser.id,
+        },
+      });
+    }
+  }
+
+  // One demo promo code (v0.6), idempotent by code and never
+  // overwritten on re-seed (an edited/deactivated code stays as-is).
+  const existingPromo = await prisma.promoCode.findFirst({
+    where: { organizationId: org.id, code: 'BIENVENUE10' },
+    select: { id: true },
+  });
+  if (!existingPromo) {
+    await prisma.promoCode.create({
+      data: {
+        organizationId: org.id,
+        code: 'BIENVENUE10',
+        type: 'PERCENT',
+        value: '10.00',
+        active: true,
+      },
+    });
+  }
+
+  // Fictional demo employees (v0.6 HR/payroll), idempotent by email
+  // within the demo org; existing rows (including demo edits to
+  // salary/position) are left untouched.
+  const employeeSpecs = [
+    {
+      firstName: 'Khadija',
+      lastName: 'Mansouri',
+      email: 'khadija.mansouri@example.com',
+      phone: '+212 6 61 00 00 11',
+      position: 'Responsable des opérations',
+      department: 'Opérations',
+      hireDate: new Date(Date.UTC(2023, 0, 15)),
+      baseSalary: '12000.00',
+      dependents: 3,
+    },
+    {
+      firstName: 'Yassine',
+      lastName: 'El Amrani',
+      email: 'yassine.elamrani@example.com',
+      phone: '+212 6 61 00 00 12',
+      position: 'Comptable',
+      department: 'Finance',
+      hireDate: new Date(Date.UTC(2024, 2, 1)),
+      baseSalary: '8500.00',
+      dependents: 2,
+    },
+    {
+      firstName: 'Omar',
+      lastName: 'Benjelloun',
+      email: 'omar.benjelloun@example.com',
+      phone: '+212 6 61 00 00 13',
+      position: 'Commercial',
+      department: 'Ventes',
+      hireDate: new Date(Date.UTC(2024, 8, 2)),
+      baseSalary: '6200.00',
+      dependents: 0,
+    },
+  ];
+  const demoEmployees = [];
+  for (const spec of employeeSpecs) {
+    const existing = await prisma.employee.findFirst({
+      where: { organizationId: org.id, email: spec.email },
+    });
+    demoEmployees.push(
+      existing ??
+        (await prisma.employee.create({
+          data: { organizationId: org.id, contractType: 'CDI', ...spec },
+        })),
+    );
+  }
+
+  // A few attendance rows for the current month: the last three
+  // weekdays up to today (UTC, date-only semantics). Upsert with an
+  // empty update, so re-seeds and demo edits are never overwritten.
+  const attendanceDays: Date[] = [];
+  for (let offset = 0; attendanceDays.length < 3 && offset < 10; offset += 1) {
+    const now = new Date();
+    const day = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - offset),
+    );
+    if (day.getUTCMonth() !== now.getUTCMonth()) break;
+    const weekday = day.getUTCDay();
+    if (weekday !== 0 && weekday !== 6) attendanceDays.push(day);
+  }
+  for (const [index, employee] of demoEmployees.entries()) {
+    for (const [dayIndex, date] of attendanceDays.entries()) {
+      await prisma.attendance.upsert({
+        where: { employeeId_date: { employeeId: employee.id, date } },
+        update: {},
+        create: {
+          organizationId: org.id,
+          employeeId: employee.id,
+          date,
+          // One absence in the demo data so payroll has something to
+          // prorate; everyone else is present.
+          status: index === 2 && dayIndex === attendanceDays.length - 1 ? 'ABSENT' : 'PRESENT',
         },
       });
     }

@@ -13,7 +13,10 @@ export interface InvoicePdfData {
   issuedAt: Date | string;
   dueDate: Date | string;
   status: string;
+  /** HT after discount. Gross HT = subtotalHt + discountHt. */
   subtotalHt: string;
+  discountHt?: string;
+  discountLabel?: string | null;
   totalTva: string;
   totalTtc: string;
   customerSnapshot: Record<string, unknown>;
@@ -31,6 +34,8 @@ const LABELS = {
     qty: 'Qté',
     unitHt: 'P.U. HT',
     tva: 'TVA',
+    grossHt: 'Sous-total HT brut',
+    discount: 'Remise',
     totalHt: 'Total HT',
     totalTva: 'Total TVA',
     totalTtc: 'Total TTC',
@@ -45,6 +50,8 @@ const LABELS = {
     qty: 'Qty',
     unitHt: 'Unit HT',
     tva: 'VAT',
+    grossHt: 'Gross subtotal HT',
+    discount: 'Discount',
     totalHt: 'Subtotal HT',
     totalTva: 'Total VAT',
     totalTtc: 'Total TTC',
@@ -197,15 +204,39 @@ export function generateInvoicePdf(
     doc.moveTo(left, y).lineTo(right, y).stroke();
     y += 12;
 
-    // Totals, right-aligned.
-    const totals: [string, string, boolean][] = [
+    // Totals, right-aligned. Line HT amounts in the table are already
+    // discounted; when a discount applies, show gross HT and the
+    // discount (with its snapshot label) above the discounted total.
+    const discountCents = Math.round(
+      (Number(invoice.discountHt ?? 0) || 0) * 100,
+    );
+    const totals: [string, string, boolean][] = [];
+    if (discountCents > 0) {
+      const grossCents =
+        Math.round((Number(invoice.subtotalHt) || 0) * 100) + discountCents;
+      totals.push([labels.grossHt, (grossCents / 100).toFixed(2), false]);
+      const discountLabel = sanitizePdfText(invoice.discountLabel, 60);
+      totals.push([
+        discountLabel
+          ? `${labels.discount} (${discountLabel})`
+          : labels.discount,
+        `-${(discountCents / 100).toFixed(2)}`,
+        false,
+      ]);
+    }
+    totals.push(
       [labels.totalHt, invoice.subtotalHt, false],
       [labels.totalTva, invoice.totalTva, false],
       [labels.totalTtc, invoice.totalTtc, true],
-    ];
+    );
     for (const [label, amount, bold] of totals) {
       doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(bold ? 12 : 10);
-      doc.text(`${label}:`, 356, y, { width: 110, align: 'right' });
+      doc.text(`${label}:`, 246, y, {
+        width: 220,
+        align: 'right',
+        ellipsis: true,
+        lineBreak: false,
+      });
       doc.text(
         `${sanitizePdfText(amount, 24)} ${labels.currency}`,
         470,

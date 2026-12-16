@@ -11,7 +11,21 @@ import { AuthContext } from './common';
 const auth: AuthContext = { userId: 'user-1', organizationId: 'org-1', role: 'MEMBER' };
 
 function make() {
+  // In-JS stand-in for the AiRateLimit upsert: keyed by userId,
+  // resets when the stored window is older than the incoming one.
+  const rateLimitRows = new Map<string, { windowStart: Date; count: number }>();
   const prisma = {
+    $queryRaw: jest.fn(
+      async (_strings: unknown, userId: string, windowStart: Date) => {
+        const row = rateLimitRows.get(userId);
+        if (!row || row.windowStart < windowStart) {
+          rateLimitRows.set(userId, { windowStart, count: 1 });
+          return [{ count: 1 }];
+        }
+        row.count += 1;
+        return [{ count: row.count }];
+      },
+    ),
     salesOrderItem: {
       groupBy: jest.fn().mockResolvedValue([
         {
@@ -80,6 +94,7 @@ function make() {
   return {
     service: new AiService(prisma as never, dashboard as never, audit as never),
     prisma,
+    rateLimitRows,
     dashboard,
     audit,
   };
@@ -174,6 +189,55 @@ describe('AiService', () => {
     });
   });
 
+  it('topSellers revenue in the summary is net of promo discount', async () => {
+    process.env.AI_SERVICE_URL = 'http://ai-service:8000';
+    const fetchMock = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ mode: 'gemini', answer: 'ok' }),
+    });
+    global.fetch = fetchMock as never;
+    const { service, prisma } = make();
+    // Gross lineTotals 3000 + 300 with a 330 HT discount (10%):
+    // shares 300 / 30, so net revenue 2700 / 270.
+    prisma.salesOrderItem.groupBy.mockResolvedValue([
+      { productId: 'p1', productName: 'Laptop', sku: 'LAP-001', _sum: { quantity: 3, lineTotal: '3000.00' } },
+      { productId: 'p2', productName: 'Mouse', sku: 'MOU-001', _sum: { quantity: 3, lineTotal: '300.00' } },
+    ]);
+    prisma.salesOrder.findMany.mockImplementation(
+      async (args: { where?: { discountTotal?: unknown } }) =>
+        args.where?.discountTotal
+          ? [
+              {
+                discountTotal: '330.00',
+                items: [
+                  { id: 'i1', productId: 'p1', productName: 'Laptop', sku: 'LAP-001', lineTotal: '3000.00' },
+                  { id: 'i2', productId: 'p2', productName: 'Mouse', sku: 'MOU-001', lineTotal: '300.00' },
+                ],
+              },
+            ]
+          : [],
+    );
+    const answer = await service.ask(auth, {
+      question: 'Quels produits sont en stock faible ?',
+      locale: 'fr',
+    });
+    expect(answer.mode).toBe('gemini');
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.summary.topSellers).toEqual([
+      { name: 'Laptop', sku: 'LAP-001', quantitySold: 3, revenue: 2700 },
+      { name: 'Mouse', sku: 'MOU-001', quantitySold: 3, revenue: 270 },
+    ]);
+    const discountQuery = prisma.salesOrder.findMany.mock.calls.find(
+      (call: [{ where?: { discountTotal?: unknown } }]) =>
+        call[0].where?.discountTotal,
+    );
+    expect(discountQuery[0].where).toMatchObject({
+      organizationId: 'org-1',
+      status: 'CONFIRMED',
+      discountTotal: { gt: 0 },
+    });
+  });
+
   it('returns unavailable (200 shape) when the AI service errors', async () => {
     process.env.AI_SERVICE_URL = 'http://ai-service:8000';
     global.fetch = jest.fn().mockRejectedValue(new Error('timeout')) as never;
@@ -203,6 +267,46 @@ describe('AiService', () => {
     await expect(
       service.ask({ ...auth, userId: 'user-2' }, { question: 'Hi', locale: 'en' }),
     ).resolves.toMatchObject({ mode: 'gemini' });
+  });
+});
+
+describe('AiService DB-backed rate limit', () => {
+  it('counter lives in the DB upsert, keyed per user (shared across instances)', async () => {
+    delete process.env.AI_SERVICE_URL;
+    const { service, prisma, rateLimitRows } = make();
+    await service.ask(auth, { question: 'Stock ?', locale: 'fr' });
+    await service.ask(auth, { question: 'Stock ?', locale: 'fr' });
+    // Two asks recorded via $queryRaw upsert, not in-memory state.
+    expect(prisma.$queryRaw).toHaveBeenCalledTimes(2);
+    expect(rateLimitRows.get('user-1')?.count).toBe(2);
+    // A second service instance sharing the same DB row sees the count:
+    // simulate by pre-filling the row to the limit.
+    const row = rateLimitRows.get('user-1');
+    if (row) row.count = 10;
+    await expect(
+      service.ask(auth, { question: 'One too many', locale: 'en' }),
+    ).rejects.toMatchObject({ status: 429 });
+  });
+
+  it('window resets when the stored window is stale', async () => {
+    delete process.env.AI_SERVICE_URL;
+    const { service, rateLimitRows } = make();
+    rateLimitRows.set('user-1', {
+      windowStart: new Date(Date.now() - 120_000),
+      count: 10,
+    });
+    const answer = await service.ask(auth, { question: 'Stock ?', locale: 'fr' });
+    expect(answer.mode).toBe('not_configured');
+    expect(rateLimitRows.get('user-1')?.count).toBe(1);
+  });
+
+  it('fails closed (503) when the rate-limit counter cannot be read', async () => {
+    delete process.env.AI_SERVICE_URL;
+    const { service, prisma } = make();
+    prisma.$queryRaw.mockRejectedValue(new Error('db down'));
+    await expect(
+      service.ask(auth, { question: 'Stock ?', locale: 'fr' }),
+    ).rejects.toMatchObject({ status: 503 });
   });
 });
 

@@ -42,13 +42,14 @@ def test_health_not_configured_without_key():
 
 def test_health_reports_gemini_with_key(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "test-internal-token-0123456789")
     response = client.get("/health")
     assert response.json()["mode"] == "gemini"
     assert "test-key-not-real" not in response.text
 
 
 def test_health_stays_public_when_internal_token_set(monkeypatch):
-    monkeypatch.setenv("AI_INTERNAL_TOKEN", "secret-token")
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "test-internal-token-0123456789")
     assert client.get("/health").status_code == 200
 
 
@@ -72,7 +73,11 @@ def test_answer_success_relays_answer_and_model(monkeypatch):
         return "Il reste 2 unités de LAP-001.", "gemini-3.5-flash-lite"
 
     monkeypatch.setattr(main, "call_gemini", fake_call)
-    response = client.post("/copilot/answer", json=PAYLOAD)
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "test-internal-token-0123456789")
+    response = client.post(
+        "/copilot/answer", json=PAYLOAD,
+        headers={"X-Internal-Token": "test-internal-token-0123456789"},
+    )
     assert response.status_code == 200
     assert response.json() == {
         "mode": "gemini",
@@ -89,7 +94,11 @@ def test_answer_unavailable_on_provider_failure(monkeypatch):
         raise main.GeminiUnavailable("provider error")
 
     monkeypatch.setattr(main, "call_gemini", failing_call)
-    response = client.post("/copilot/answer", json=PAYLOAD)
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "test-internal-token-0123456789")
+    response = client.post(
+        "/copilot/answer", json=PAYLOAD,
+        headers={"X-Internal-Token": "test-internal-token-0123456789"},
+    )
     assert response.status_code == 200
     body = response.json()
     assert body["mode"] == "unavailable"
@@ -210,7 +219,7 @@ def test_custom_model_env_is_used(monkeypatch):
 
 
 def test_internal_token_required_when_set(monkeypatch):
-    monkeypatch.setenv("AI_INTERNAL_TOKEN", "secret-token")
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "test-internal-token-0123456789")
     assert client.post("/copilot/answer", json=PAYLOAD).status_code == 401
     response = client.post(
         "/copilot/answer",
@@ -221,12 +230,48 @@ def test_internal_token_required_when_set(monkeypatch):
 
 
 def test_internal_token_accepted_when_correct(monkeypatch):
-    monkeypatch.setenv("AI_INTERNAL_TOKEN", "secret-token")
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "test-internal-token-0123456789")
     response = client.post(
         "/copilot/answer",
         json=PAYLOAD,
-        headers={"X-Internal-Token": "secret-token"},
+        headers={"X-Internal-Token": "test-internal-token-0123456789"},
     )
+    assert response.status_code == 200
+    assert response.json()["mode"] == "not_configured"
+
+
+def test_gemini_key_without_token_fails_closed(monkeypatch):
+    """Key set + no token: 503, Gemini never called, health says so."""
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    monkeypatch.delenv("AI_INTERNAL_TOKEN", raising=False)
+    called = []
+
+    async def fake_call(prompt):
+        called.append(prompt)
+        return "should not happen", "gemini-3.5-flash-lite"
+
+    monkeypatch.setattr(main, "call_gemini", fake_call)
+    response = client.post("/copilot/answer", json=PAYLOAD)
+    assert response.status_code == 503
+    assert "AI_INTERNAL_TOKEN" in response.json()["detail"]
+    assert called == []
+    assert client.get("/health").json()["mode"] == "misconfigured"
+
+
+def test_gemini_key_with_short_token_fails_closed(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "short")
+    response = client.post(
+        "/copilot/answer", json=PAYLOAD, headers={"X-Internal-Token": "short"}
+    )
+    assert response.status_code == 503
+    assert client.get("/health").json()["mode"] == "misconfigured"
+
+
+def test_no_key_no_token_still_not_configured(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("AI_INTERNAL_TOKEN", raising=False)
+    response = client.post("/copilot/answer", json=PAYLOAD)
     assert response.status_code == 200
     assert response.json()["mode"] == "not_configured"
 
@@ -338,8 +383,10 @@ def test_answer_accepts_darija_locale_and_answer_script(monkeypatch):
         return "الزبناء كيتسالوك 1900 درهم.", "gemini-3.5-flash-lite"
 
     monkeypatch.setattr(main, "call_gemini", fake_call)
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "test-internal-token-0123456789")
     response = client.post(
         "/copilot/answer",
+        headers={"X-Internal-Token": "test-internal-token-0123456789"},
         json={
             "question": "شكون لي مازال ما خلصش؟",
             "locale": "darija",

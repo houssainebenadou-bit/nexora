@@ -1,5 +1,6 @@
 import { PrismaService } from '../prisma/prisma.service';
 import { moneyNumber, roundMoney } from './common';
+import { allocateProportionalCents } from './promos.service';
 
 /**
  * Deterministic data tools for the AI copilot (item 20).
@@ -71,6 +72,44 @@ export interface AiToolResult {
 const DAY_MS = 86_400_000;
 const cents = (value: unknown) => Math.round(moneyNumber(value) * 100);
 const fromCents = (value: number) => roundMoney(value / 100);
+
+/**
+ * Promo/customer discounts (v0.6.0): SalesOrder.total is HT AFTER
+ * discount and discountTotal is the HT magnitude, but item.lineTotal
+ * stays pre-discount. Any aggregation summing lineTotal must net the
+ * discount out — per order for totals, allocated over lines
+ * proportionally to line gross for product buckets. Allocation is
+ * the same largest-remainder, item-id-sorted, gross-capped rule
+ * invoices/return credits use, so discounted sales and their
+ * (already discounted) return credits net symmetrically.
+ * Aggregations over order.total need no adjustment.
+ */
+function cappedDiscountCents(grossCents: number, discountTotal: unknown): number {
+  return Math.min(grossCents, Math.max(0, cents(discountTotal ?? 0)));
+}
+
+/** Per-line discount shares (cents), aligned with `items` order. */
+function discountSharesCents(
+  items: { id?: string; lineTotal: unknown }[],
+  discountTotal: unknown,
+): number[] {
+  const gross = items.map((item) => cents(item.lineTotal));
+  const sortedIndexes = items
+    .map((item, index) => ({ id: String(item.id ?? ''), index }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const allocation = allocateProportionalCents(
+    sortedIndexes.map(({ index }) => gross[index]),
+    cappedDiscountCents(
+      gross.reduce((sum, value) => sum + value, 0),
+      discountTotal,
+    ),
+  );
+  const shares = items.map(() => 0);
+  sortedIndexes.forEach(({ index }, position) => {
+    shares[index] = allocation[position];
+  });
+  return shares;
+}
 
 /* ------------------------------------------------------------------ */
 /* Language detection                                                  */
@@ -531,7 +570,7 @@ async function salesSummary(ctx: ToolContext): Promise<AiToolResult> {
       _count: { _all: true },
       _sum: { total: true },
     });
-  const [current, previous, topProducts] = await Promise.all([
+  const [current, previous, topProducts, discountedOrders] = await Promise.all([
     aggregate(from),
     aggregate(prevFrom, from),
     prisma.salesOrderItem.groupBy({
@@ -543,7 +582,37 @@ async function salesSummary(ctx: ToolContext): Promise<AiToolResult> {
       orderBy: { _sum: { lineTotal: 'desc' } },
       take: 5,
     }),
+    // groupBy sums pre-discount lineTotal; fetch only discounted
+    // orders to net each product's allocated discount share out of
+    // the displayed top-products revenue (headline revenue above
+    // already sums order.total, i.e. after discount). Guarded like
+    // the optional delegates: a partial fake without findMany
+    // degrades to gross top-products instead of crashing the tool.
+    typeof prisma.salesOrder.findMany === 'function'
+      ? prisma.salesOrder.findMany({
+          where: {
+            organizationId,
+            status: 'CONFIRMED',
+            createdAt: { gte: from, lte: now },
+            discountTotal: { gt: 0 },
+          },
+          select: {
+            discountTotal: true,
+            items: {
+              select: { id: true, productId: true, productName: true, sku: true, lineTotal: true },
+            },
+          },
+        })
+      : Promise.resolve([]),
   ]);
+  const discountByProduct = new Map<string, number>();
+  for (const order of discountedOrders) {
+    const shares = discountSharesCents(order.items, order.discountTotal);
+    order.items.forEach((item, index) => {
+      const key = `${item.productId}\0${item.productName}\0${item.sku}`;
+      discountByProduct.set(key, (discountByProduct.get(key) ?? 0) + shares[index]);
+    });
+  }
   const revenueCents = cents(current._sum.total ?? 0);
   const prevRevenueCents = cents(previous._sum.total ?? 0);
   const orders = current._count._all;
@@ -566,12 +635,19 @@ async function salesSummary(ctx: ToolContext): Promise<AiToolResult> {
         revenue: fromCents(prevRevenueCents),
       },
       revenueChangePct: changePct,
-      topProducts: topProducts.map((p) => ({
-        name: p.productName,
-        sku: p.sku,
-        quantitySold: p._sum.quantity ?? 0,
-        revenue: moneyNumber(p._sum.lineTotal ?? 0),
-      })),
+      // Ranked by net revenue (the DB take-5 is by gross lineTotal,
+      // so a heavily discounted product can only drop, never enter).
+      topProducts: topProducts
+        .map((p) => ({
+          name: p.productName,
+          sku: p.sku,
+          quantitySold: p._sum.quantity ?? 0,
+          revenue: fromCents(
+            cents(p._sum.lineTotal ?? 0) -
+              (discountByProduct.get(`${p.productId}\0${p.productName}\0${p.sku}`) ?? 0),
+          ),
+        }))
+        .sort((a, b) => b.revenue - a.revenue),
     },
     figures: [
       figure(lang, 'revenue', fromCents(revenueCents), 'MAD'),
@@ -589,8 +665,10 @@ async function marginSummary(ctx: ToolContext): Promise<AiToolResult> {
     where: { organizationId, status: 'CONFIRMED', createdAt: { gte: from, lte: now } },
     select: {
       id: true,
+      discountTotal: true,
       items: {
         select: {
+          id: true,
           productId: true,
           productName: true,
           sku: true,
@@ -610,8 +688,11 @@ async function marginSummary(ctx: ToolContext): Promise<AiToolResult> {
     { name: string; sku: string; quantity: number; revenueCents: number; costCents: number }
   >();
   for (const order of orders) {
-    for (const item of order.items) {
-      const rev = cents(item.lineTotal);
+    // Revenue net of the order discount, allocated per line so the
+    // per-product margins below are net too.
+    const shares = discountSharesCents(order.items, order.discountTotal);
+    order.items.forEach((item, index) => {
+      const rev = cents(item.lineTotal) - shares[index];
       const cost = cents(item.costPrice ?? 0) * item.quantity;
       revenueCents += rev;
       costCents += cost;
@@ -626,7 +707,7 @@ async function marginSummary(ctx: ToolContext): Promise<AiToolResult> {
       entry.revenueCents += rev;
       entry.costCents += cost;
       byProduct.set(item.productId, entry);
-    }
+    });
   }
   const productView = (p: { name: string; sku: string; quantity: number; revenueCents: number; costCents: number }) => ({
     name: p.name,
@@ -665,7 +746,7 @@ async function marginSummary(ctx: ToolContext): Promise<AiToolResult> {
       figure(lang, 'marginPct', marginPct, '%'),
       figure(lang, 'revenue', fromCents(revenueCents), 'MAD'),
     ],
-    note: 'Cost uses the costPrice snapshot taken at sale time.',
+    note: 'Revenue is net of promo/customer discounts; cost uses the costPrice snapshot taken at sale time.',
   };
 }
 
@@ -689,7 +770,10 @@ async function treasurySummary(ctx: ToolContext): Promise<AiToolResult> {
     }),
     prisma.salesOrder.findMany({
       where: { organizationId, status: 'CONFIRMED', createdAt: { gte: from, lte: now } },
-      select: { items: { select: { quantity: true, costPrice: true, lineTotal: true } } },
+      select: {
+        discountTotal: true,
+        items: { select: { quantity: true, costPrice: true, lineTotal: true } },
+      },
       take: 2000,
     }),
     prisma.expense.findMany({
@@ -740,10 +824,15 @@ async function treasurySummary(ctx: ToolContext): Promise<AiToolResult> {
   let salesCents = 0;
   let cogsCents = 0;
   for (const order of orders) {
+    // Sales revenue net of the order discount (lineTotal is
+    // pre-discount), same definition as ExpensesService treasury.
+    let orderGrossCents = 0;
     for (const item of order.items) {
-      salesCents += cents(item.lineTotal);
+      orderGrossCents += cents(item.lineTotal);
       cogsCents += cents(item.costPrice ?? 0) * item.quantity;
     }
+    salesCents +=
+      orderGrossCents - cappedDiscountCents(orderGrossCents, order.discountTotal);
   }
   const byCategory = new Map<string, number>();
   let expensesCents = 0;

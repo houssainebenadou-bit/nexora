@@ -28,6 +28,13 @@ const COLLECTIONS = [
   'lots',
   'expenses',
   'purchaseReceipts',
+  'promoCodes',
+  'employees',
+  'attendance',
+  'leaveRequests',
+  'payrollRuns',
+  'payslips',
+  'employeeDocuments',
   'notifications',
   'auditEvents',
 ] as const;
@@ -106,6 +113,42 @@ function reqMoney(row: Row, field: string, ctx: string): string {
     fail(`${ctx}.${field} must be a money amount >= 0 with at most 2 decimals`);
   }
   return n.toFixed(2);
+}
+
+/** Optional money: absent/null in older backups means the default. */
+function optMoney(row: Row, field: string, ctx: string, fallback = '0.00'): string {
+  if (row[field] === undefined || row[field] === null) return fallback;
+  return reqMoney(row, field, ctx);
+}
+
+function optMoneyOrNull(row: Row, field: string, ctx: string): string | null {
+  if (row[field] === undefined || row[field] === null) return null;
+  return reqMoney(row, field, ctx);
+}
+
+/** Percent discount (customer pricing / PERCENT promo): 0-90, 2 decimals. */
+function optPercent(row: Row, field: string, ctx: string): string {
+  const value = optMoney(row, field, ctx);
+  if (Number(value) > 90) fail(`${ctx}.${field} must be at most 90`);
+  return value;
+}
+
+function optIntOrNull(
+  row: Row,
+  field: string,
+  ctx: string,
+  min: number,
+  max: number,
+): number | null {
+  if (row[field] === undefined || row[field] === null) return null;
+  return reqInt(row, field, ctx, min, max);
+}
+
+function optBool(row: Row, field: string, ctx: string, fallback: boolean): boolean {
+  const value = row[field];
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== 'boolean') fail(`${ctx}.${field} must be a boolean`);
+  return value;
 }
 
 function optDate(row: Row, field: string, ctx: string): Date | null {
@@ -228,6 +271,13 @@ export function validateBackup(backup: unknown) {
   idSet(data.lots, 'lots');
   idSet(data.expenses, 'expenses');
   idSet(data.purchaseReceipts, 'purchaseReceipts');
+  const promoCodeIds = idSet(data.promoCodes, 'promoCodes');
+  const employeeIds = idSet(data.employees, 'employees');
+  idSet(data.attendance, 'attendance');
+  idSet(data.leaveRequests, 'leaveRequests');
+  const payrollRunIds = idSet(data.payrollRuns, 'payrollRuns');
+  idSet(data.payslips, 'payslips');
+  idSet(data.employeeDocuments, 'employeeDocuments');
   idSet(data.notifications, 'notifications');
   idSet(data.auditEvents, 'auditEvents');
 
@@ -284,6 +334,31 @@ export function validateBackup(backup: unknown) {
       reqString(r, 'number', `customerReturns[${i}]`, 40),
     ),
     'customerReturns.number',
+  );
+  unique(
+    data.promoCodes.map((r, i) => reqString(r, 'code', `promoCodes[${i}]`, 64)),
+    'promoCodes.code',
+  );
+  unique(
+    data.attendance.map(
+      (r, i) =>
+        `${reqString(r, 'employeeId', `attendance[${i}]`, 128)}@${reqDate(r, 'date', `attendance[${i}]`).toISOString()}`,
+    ),
+    'attendance.employeeId+date',
+  );
+  unique(
+    data.payrollRuns.map(
+      (r, i) =>
+        `${reqInt(r, 'periodYear', `payrollRuns[${i}]`, 2000, 2100)}-${reqInt(r, 'periodMonth', `payrollRuns[${i}]`, 1, 12)}`,
+    ),
+    'payrollRuns.period',
+  );
+  unique(
+    data.payslips.map(
+      (r, i) =>
+        `${reqString(r, 'payrollRunId', `payslips[${i}]`, 128)}@${reqString(r, 'employeeId', `payslips[${i}]`, 128)}`,
+    ),
+    'payslips.payrollRunId+employeeId',
   );
 
   data.products.forEach((row, i) => {
@@ -357,6 +432,8 @@ export function validateBackup(backup: unknown) {
     optString(row, 'address', ctx, 255);
     // Customer 360 notes; absent in pre-item-16 backups (= null).
     optString(row, 'notes', ctx, 5000);
+    // Standing discount; absent in pre-v0.6 backups (= 0).
+    optPercent(row, 'discountPercent', ctx);
     optDate(row, 'archivedAt', ctx);
   });
   data.suppliers.forEach((row, i) => {
@@ -441,6 +518,10 @@ export function validateBackup(backup: unknown) {
     );
     reqEnum(row, 'status', ctx, ['CONFIRMED', 'CANCELLED'] as const, 'CONFIRMED');
     reqMoney(row, 'total', ctx);
+    // Discount snapshot; absent in pre-v0.6 backups (= 0 / null).
+    optMoney(row, 'discountTotal', ctx);
+    optString(row, 'discountLabel', ctx, 160);
+    assertRef(promoCodeIds, optString(row, 'promoCodeId', ctx, 128), ctx, 'promoCode');
     optDate(row, 'createdAt', ctx);
     validateItems(row, ctx, 'unitPrice', false);
   });
@@ -476,6 +557,9 @@ export function validateBackup(backup: unknown) {
     reqDate(row, 'dueDate', ctx);
     optDate(row, 'paidAt', ctx);
     reqMoney(row, 'subtotalHt', ctx);
+    // Discount snapshot; absent in pre-v0.6 backups (= 0 / null).
+    optMoney(row, 'discountHt', ctx);
+    optString(row, 'discountLabel', ctx, 160);
     reqMoney(row, 'totalTva', ctx);
     reqMoney(row, 'totalTtc', ctx);
     if (!isRow(row.customerSnapshot)) fail(`${ctx}.customerSnapshot must be an object`);
@@ -749,6 +833,121 @@ export function validateBackup(backup: unknown) {
     optDate(row, 'createdAt', ctx);
   });
 
+  data.promoCodes.forEach((row, i) => {
+    const ctx = `promoCodes[${i}]`;
+    const type = reqEnum(row, 'type', ctx, ['PERCENT', 'FIXED'] as const, 'PERCENT');
+    const value = reqMoney(row, 'value', ctx);
+    if (Number(value) <= 0) fail(`${ctx}.value must be greater than 0`);
+    if (type === 'PERCENT' && Number(value) > 90) {
+      fail(`${ctx}.value must be at most 90 for a PERCENT promo`);
+    }
+    optMoneyOrNull(row, 'minSubtotalHt', ctx);
+    const maxUses = optIntOrNull(row, 'maxUses', ctx, 1, 1_000_000);
+    const usedCount = optInt(row, 'usedCount', ctx, 0, 1_000_000, 0);
+    if (maxUses !== null && usedCount > maxUses) {
+      fail(`${ctx}.usedCount exceeds maxUses`);
+    }
+    const validFrom = optDate(row, 'validFrom', ctx);
+    const validUntil = optDate(row, 'validUntil', ctx);
+    if (validFrom && validUntil && validFrom > validUntil) {
+      fail(`${ctx}.validFrom is after validUntil`);
+    }
+    optBool(row, 'active', ctx, true);
+    assertRef(customerIds, optString(row, 'customerId', ctx, 128), ctx, 'customer');
+    optDate(row, 'createdAt', ctx);
+  });
+
+  data.employees.forEach((row, i) => {
+    const ctx = `employees[${i}]`;
+    reqString(row, 'firstName', ctx, 80);
+    reqString(row, 'lastName', ctx, 80);
+    optString(row, 'email', ctx, 254);
+    optString(row, 'phone', ctx, 32);
+    optString(row, 'cin', ctx, 32);
+    reqString(row, 'position', ctx, 120);
+    optString(row, 'department', ctx, 120);
+    reqEnum(row, 'contractType', ctx, ['CDI', 'CDD', 'STAGE', 'FREELANCE'] as const, 'CDI');
+    const hireDate = reqDate(row, 'hireDate', ctx);
+    const endDate = optDate(row, 'endDate', ctx);
+    if (endDate && endDate < hireDate) fail(`${ctx}.endDate is before hireDate`);
+    reqMoney(row, 'baseSalary', ctx);
+    optInt(row, 'dependents', ctx, 0, 20, 0);
+    optDate(row, 'archivedAt', ctx);
+    optDate(row, 'createdAt', ctx);
+  });
+
+  data.attendance.forEach((row, i) => {
+    const ctx = `attendance[${i}]`;
+    assertRef(employeeIds, reqString(row, 'employeeId', ctx, 128), ctx, 'employee');
+    reqDate(row, 'date', ctx);
+    reqEnum(row, 'status', ctx, ['PRESENT', 'ABSENT', 'LEAVE', 'SICK'] as const, 'PRESENT');
+    optString(row, 'note', ctx, 500);
+    optDate(row, 'createdAt', ctx);
+  });
+
+  data.leaveRequests.forEach((row, i) => {
+    const ctx = `leaveRequests[${i}]`;
+    assertRef(employeeIds, reqString(row, 'employeeId', ctx, 128), ctx, 'employee');
+    reqEnum(row, 'type', ctx, ['ANNUAL', 'SICK', 'UNPAID', 'OTHER'] as const, 'ANNUAL');
+    const startDate = reqDate(row, 'startDate', ctx);
+    const endDate = reqDate(row, 'endDate', ctx);
+    if (endDate < startDate) fail(`${ctx}.endDate is before startDate`);
+    reqEnum(row, 'status', ctx, ['PENDING', 'APPROVED', 'REJECTED'] as const, 'PENDING');
+    optString(row, 'reason', ctx, 500);
+    // decidedById is a user id and is never exported/imported.
+    optDate(row, 'createdAt', ctx);
+  });
+
+  data.payrollRuns.forEach((row, i) => {
+    const ctx = `payrollRuns[${i}]`;
+    reqInt(row, 'periodYear', ctx, 2000, 2100);
+    reqInt(row, 'periodMonth', ctx, 1, 12);
+    reqEnum(row, 'status', ctx, ['DRAFT', 'FINALIZED'] as const, 'DRAFT');
+    optMoney(row, 'totalGross', ctx);
+    optMoney(row, 'totalNet', ctx);
+    optMoney(row, 'totalWithheld', ctx);
+    // createdById is a user id and is never exported/imported.
+    optDate(row, 'finalizedAt', ctx);
+    optDate(row, 'createdAt', ctx);
+  });
+
+  data.payslips.forEach((row, i) => {
+    const ctx = `payslips[${i}]`;
+    assertRef(payrollRunIds, reqString(row, 'payrollRunId', ctx, 128), ctx, 'payrollRun');
+    assertRef(employeeIds, reqString(row, 'employeeId', ctx, 128), ctx, 'employee');
+    reqString(row, 'employeeName', ctx, 160);
+    reqString(row, 'position', ctx, 120);
+    reqMoney(row, 'baseSalary', ctx);
+    reqInt(row, 'workedDays', ctx, 0, 31);
+    reqInt(row, 'absentDays', ctx, 0, 31);
+    const gross = Number(reqMoney(row, 'gross', ctx));
+    const withheld =
+      Number(reqMoney(row, 'cnss', ctx)) +
+      Number(reqMoney(row, 'amo', ctx)) +
+      Number(reqMoney(row, 'ir', ctx));
+    const net = Number(reqMoney(row, 'net', ctx));
+    if (Math.abs(gross - withheld - net) > 0.01) {
+      fail(`${ctx} gross does not equal net + cnss + amo + ir`);
+    }
+    if (!isRow(row.breakdown)) fail(`${ctx}.breakdown must be an object`);
+    optDate(row, 'createdAt', ctx);
+  });
+
+  // Employee documents: METADATA ONLY. The file blob (`data`) and the
+  // uploader's user id are never part of a backup; a row carrying a
+  // blob is rejected outright rather than silently imported.
+  data.employeeDocuments.forEach((row, i) => {
+    const ctx = `employeeDocuments[${i}]`;
+    if (row.data !== undefined) {
+      fail(`${ctx}.data must not be included (document metadata only)`);
+    }
+    assertRef(employeeIds, reqString(row, 'employeeId', ctx, 128), ctx, 'employee');
+    reqString(row, 'name', ctx, 255);
+    reqString(row, 'mimeType', ctx, 128);
+    reqInt(row, 'sizeBytes', ctx, 0, 100_000_000);
+    optDate(row, 'createdAt', ctx);
+  });
+
   data.notifications.forEach((row, i) => {
     const ctx = `notifications[${i}]`;
     reqString(row, 'type', ctx, 64);
@@ -783,7 +982,10 @@ export function validateBackup(backup: unknown) {
 /**
  * Organization backup/restore (OWNER only, enforced by permission).
  * Export is a whitelist serialisation: no password hashes, refresh
- * tokens, memberships or user emails ever leave. Import creates a NEW
+ * tokens, memberships or user emails ever leave. AuthToken,
+ * AuthRateLimit and AiRateLimit rows are operational state and are
+ * never exported either; employee documents leave as metadata only
+ * (never the file blob). Import creates a NEW
  * organization (the importer becomes its OWNER), remaps every id, and
  * preserves totals, stock levels and invoice numbers; invoice
  * counters are rebuilt from the highest imported number per year.
@@ -816,6 +1018,13 @@ export class BackupService {
       lots,
       expenses,
       purchaseReceipts,
+      promoCodes,
+      employees,
+      attendance,
+      leaveRequests,
+      payrollRuns,
+      payslips,
+      employeeDocuments,
       notifications,
       auditEvents,
     ] = await Promise.all([
@@ -857,6 +1066,45 @@ export class BackupService {
         : Promise.resolve([]),
       typeof this.prisma.purchaseReceipt?.findMany === 'function'
         ? this.prisma.purchaseReceipt.findMany({ where, orderBy })
+        : Promise.resolve([]),
+      // v0.6 collections; guarded so partial clients degrade.
+      typeof this.prisma.promoCode?.findMany === 'function'
+        ? this.prisma.promoCode.findMany({ where, orderBy })
+        : Promise.resolve([]),
+      typeof this.prisma.employee?.findMany === 'function'
+        ? this.prisma.employee.findMany({ where, orderBy })
+        : Promise.resolve([]),
+      typeof this.prisma.attendance?.findMany === 'function'
+        ? this.prisma.attendance.findMany({ where, orderBy })
+        : Promise.resolve([]),
+      typeof this.prisma.leaveRequest?.findMany === 'function'
+        ? this.prisma.leaveRequest.findMany({ where, orderBy })
+        : Promise.resolve([]),
+      typeof this.prisma.payrollRun?.findMany === 'function'
+        ? this.prisma.payrollRun.findMany({ where, orderBy })
+        : Promise.resolve([]),
+      // Payslip has no organizationId; scope through its payroll run.
+      typeof this.prisma.payslip?.findMany === 'function'
+        ? this.prisma.payslip.findMany({
+            where: { payrollRun: { organizationId } },
+            orderBy,
+          })
+        : Promise.resolve([]),
+      // Metadata ONLY: the `data` blob (and uploadedById) is never
+      // even selected, so it cannot leak into the JSON backup.
+      typeof this.prisma.employeeDocument?.findMany === 'function'
+        ? this.prisma.employeeDocument.findMany({
+            where,
+            orderBy,
+            select: {
+              id: true,
+              employeeId: true,
+              name: true,
+              mimeType: true,
+              sizeBytes: true,
+              createdAt: true,
+            },
+          })
         : Promise.resolve([]),
       this.prisma.notification.findMany({ where, orderBy }),
       includeAudit
@@ -928,6 +1176,7 @@ export class BackupService {
         phone: c.phone ?? null,
         address: c.address ?? null,
         notes: c.notes ?? null,
+        discountPercent: moneyString(c.discountPercent ?? 0),
         archivedAt: c.archivedAt ?? null,
         createdAt: c.createdAt,
         updatedAt: c.updatedAt,
@@ -939,6 +1188,9 @@ export class BackupService {
         warehouseId: o.warehouseId ?? null,
         status: o.status,
         total: moneyString(o.total),
+        discountTotal: moneyString(o.discountTotal ?? 0),
+        discountLabel: o.discountLabel ?? null,
+        promoCodeId: o.promoCodeId ?? null,
         idempotencyKey: o.idempotencyKey,
         createdAt: o.createdAt,
         updatedAt: o.updatedAt,
@@ -993,6 +1245,8 @@ export class BackupService {
         paidAt: inv.paidAt ?? null,
         status: inv.status,
         subtotalHt: moneyString(inv.subtotalHt),
+        discountHt: moneyString(inv.discountHt ?? 0),
+        discountLabel: inv.discountLabel ?? null,
         totalTva: moneyString(inv.totalTva),
         totalTtc: moneyString(inv.totalTtc),
         customerSnapshot: inv.customerSnapshot,
@@ -1089,6 +1343,103 @@ export class BackupService {
         unitCost: moneyString(r.unitCost),
         total: moneyString(r.total),
         createdAt: r.createdAt,
+      })),
+      promoCodes: promoCodes.map((c) => ({
+        id: c.id,
+        code: c.code,
+        type: c.type,
+        value: moneyString(c.value),
+        minSubtotalHt:
+          c.minSubtotalHt === null || c.minSubtotalHt === undefined
+            ? null
+            : moneyString(c.minSubtotalHt),
+        maxUses: c.maxUses ?? null,
+        usedCount: c.usedCount ?? 0,
+        validFrom: c.validFrom ?? null,
+        validUntil: c.validUntil ?? null,
+        active: c.active ?? true,
+        customerId: c.customerId ?? null,
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
+      })),
+      employees: employees.map((e) => ({
+        id: e.id,
+        firstName: e.firstName,
+        lastName: e.lastName,
+        email: e.email ?? null,
+        phone: e.phone ?? null,
+        cin: e.cin ?? null,
+        position: e.position,
+        department: e.department ?? null,
+        contractType: e.contractType ?? 'CDI',
+        hireDate: e.hireDate,
+        endDate: e.endDate ?? null,
+        baseSalary: moneyString(e.baseSalary),
+        dependents: e.dependents ?? 0,
+        archivedAt: e.archivedAt ?? null,
+        createdAt: e.createdAt,
+        updatedAt: e.updatedAt,
+      })),
+      attendance: attendance.map((a) => ({
+        id: a.id,
+        employeeId: a.employeeId,
+        date: a.date,
+        status: a.status ?? 'PRESENT',
+        note: a.note ?? null,
+        createdAt: a.createdAt,
+        updatedAt: a.updatedAt,
+      })),
+      leaveRequests: leaveRequests.map((l) => ({
+        id: l.id,
+        employeeId: l.employeeId,
+        type: l.type ?? 'ANNUAL',
+        startDate: l.startDate,
+        endDate: l.endDate,
+        status: l.status ?? 'PENDING',
+        reason: l.reason ?? null,
+        // decidedById (user id) is not exported.
+        createdAt: l.createdAt,
+        updatedAt: l.updatedAt,
+      })),
+      payrollRuns: payrollRuns.map((r) => ({
+        id: r.id,
+        periodYear: r.periodYear,
+        periodMonth: r.periodMonth,
+        status: r.status ?? 'DRAFT',
+        totalGross: moneyString(r.totalGross ?? 0),
+        totalNet: moneyString(r.totalNet ?? 0),
+        totalWithheld: moneyString(r.totalWithheld ?? 0),
+        // createdById (user id) is not exported.
+        finalizedAt: r.finalizedAt ?? null,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+      })),
+      payslips: payslips.map((slip) => ({
+        id: slip.id,
+        payrollRunId: slip.payrollRunId,
+        employeeId: slip.employeeId,
+        employeeName: slip.employeeName,
+        position: slip.position,
+        baseSalary: moneyString(slip.baseSalary),
+        workedDays: slip.workedDays,
+        absentDays: slip.absentDays,
+        gross: moneyString(slip.gross),
+        cnss: moneyString(slip.cnss),
+        amo: moneyString(slip.amo),
+        ir: moneyString(slip.ir),
+        net: moneyString(slip.net),
+        breakdown: slip.breakdown,
+        createdAt: slip.createdAt,
+      })),
+      // Metadata only (see the select above): no `data` blob, no
+      // uploadedById. Import does not recreate document rows.
+      employeeDocuments: employeeDocuments.map((d) => ({
+        id: d.id,
+        employeeId: d.employeeId,
+        name: d.name,
+        mimeType: d.mimeType,
+        sizeBytes: d.sizeBytes,
+        createdAt: d.createdAt,
       })),
       notifications: notifications.map((n) => ({
         id: n.id,
@@ -1314,6 +1665,7 @@ export class BackupService {
             phone: (c.phone as string | null) ?? null,
             address: (c.address as string | null) ?? null,
             notes: (c.notes as string | null) ?? null,
+            discountPercent: optPercent(c, 'discountPercent', 'customers'),
             archivedAt: dateOrNull(c.archivedAt),
             createdAt: date(c.createdAt),
             updatedAt: date(c.updatedAt),
@@ -1336,6 +1688,26 @@ export class BackupService {
           })),
         });
       }
+      if (data.promoCodes.length > 0) {
+        await tx.promoCode.createMany({
+          data: data.promoCodes.map((c) => ({
+            id: newId(c.id as string),
+            organizationId,
+            code: c.code as string,
+            type: ((c.type as string | undefined) ?? 'PERCENT') as 'PERCENT' | 'FIXED',
+            value: reqMoney(c, 'value', 'promoCodes'),
+            minSubtotalHt: optMoneyOrNull(c, 'minSubtotalHt', 'promoCodes'),
+            maxUses: optIntOrNull(c, 'maxUses', 'promoCodes', 1, 1_000_000),
+            usedCount: (c.usedCount as number | undefined) ?? 0,
+            validFrom: dateOrNull(c.validFrom),
+            validUntil: dateOrNull(c.validUntil),
+            active: c.active !== false,
+            customerId: ref(c.customerId),
+            createdAt: date(c.createdAt),
+            updatedAt: date(c.updatedAt),
+          })),
+        });
+      }
       if (data.orders.length > 0) {
         await tx.salesOrder.createMany({
           data: data.orders.map((o) => ({
@@ -1346,6 +1718,9 @@ export class BackupService {
             warehouseId: ref(o.warehouseId),
             status: ((o.status as string | undefined) ?? 'CONFIRMED') as 'CONFIRMED' | 'CANCELLED',
             total: reqMoney(o, 'total', 'orders'),
+            discountTotal: optMoney(o, 'discountTotal', 'orders'),
+            discountLabel: (o.discountLabel as string | null) ?? null,
+            promoCodeId: ref(o.promoCodeId),
             idempotencyKey: o.idempotencyKey as string,
             createdAt: date(o.createdAt),
             updatedAt: date(o.updatedAt),
@@ -1439,6 +1814,8 @@ export class BackupService {
             paidAt: dateOrNull(inv.paidAt),
             status: ((inv.status as string | undefined) ?? 'ISSUED') as 'ISSUED' | 'PAID' | 'CANCELLED',
             subtotalHt: reqMoney(inv, 'subtotalHt', 'invoices'),
+            discountHt: optMoney(inv, 'discountHt', 'invoices'),
+            discountLabel: (inv.discountLabel as string | null) ?? null,
             totalTva: reqMoney(inv, 'totalTva', 'invoices'),
             totalTtc: reqMoney(inv, 'totalTtc', 'invoices'),
             customerSnapshot: inv.customerSnapshot as never,
@@ -1628,6 +2005,127 @@ export class BackupService {
           })),
         });
       }
+      if (data.employees.length > 0) {
+        await tx.employee.createMany({
+          data: data.employees.map((e) => ({
+            id: newId(e.id as string),
+            organizationId,
+            firstName: e.firstName as string,
+            lastName: e.lastName as string,
+            email: (e.email as string | null) ?? null,
+            phone: (e.phone as string | null) ?? null,
+            cin: (e.cin as string | null) ?? null,
+            position: e.position as string,
+            department: (e.department as string | null) ?? null,
+            contractType: ((e.contractType as string | undefined) ?? 'CDI') as
+              | 'CDI'
+              | 'CDD'
+              | 'STAGE'
+              | 'FREELANCE',
+            hireDate: new Date(e.hireDate as string),
+            endDate: dateOrNull(e.endDate),
+            baseSalary: reqMoney(e, 'baseSalary', 'employees'),
+            dependents: (e.dependents as number | undefined) ?? 0,
+            archivedAt: dateOrNull(e.archivedAt),
+            createdAt: date(e.createdAt),
+            updatedAt: date(e.updatedAt),
+          })),
+        });
+      }
+      if (data.attendance.length > 0) {
+        await tx.attendance.createMany({
+          data: data.attendance.map((a) => ({
+            id: newId(a.id as string),
+            organizationId,
+            employeeId: newId(a.employeeId as string),
+            date: new Date(a.date as string),
+            status: ((a.status as string | undefined) ?? 'PRESENT') as
+              | 'PRESENT'
+              | 'ABSENT'
+              | 'LEAVE'
+              | 'SICK',
+            note: (a.note as string | null) ?? null,
+            createdAt: date(a.createdAt),
+            updatedAt: date(a.updatedAt),
+          })),
+        });
+      }
+      if (data.leaveRequests.length > 0) {
+        await tx.leaveRequest.createMany({
+          data: data.leaveRequests.map((l) => ({
+            id: newId(l.id as string),
+            organizationId,
+            employeeId: newId(l.employeeId as string),
+            type: ((l.type as string | undefined) ?? 'ANNUAL') as
+              | 'ANNUAL'
+              | 'SICK'
+              | 'UNPAID'
+              | 'OTHER',
+            startDate: new Date(l.startDate as string),
+            endDate: new Date(l.endDate as string),
+            status: ((l.status as string | undefined) ?? 'PENDING') as
+              | 'PENDING'
+              | 'APPROVED'
+              | 'REJECTED',
+            reason: (l.reason as string | null) ?? null,
+            // Original decider ids are not exported; a decided request
+            // is attributed to the importer (like purchase orders).
+            decidedById:
+              l.status && l.status !== 'PENDING' ? auth.userId : null,
+            createdAt: date(l.createdAt),
+            updatedAt: date(l.updatedAt),
+          })),
+        });
+      }
+      if (data.payrollRuns.length > 0) {
+        await tx.payrollRun.createMany({
+          data: data.payrollRuns.map((r) => ({
+            id: newId(r.id as string),
+            organizationId,
+            periodYear: r.periodYear as number,
+            periodMonth: r.periodMonth as number,
+            status: ((r.status as string | undefined) ?? 'DRAFT') as
+              | 'DRAFT'
+              | 'FINALIZED',
+            totalGross: optMoney(r, 'totalGross', 'payrollRuns'),
+            totalNet: optMoney(r, 'totalNet', 'payrollRuns'),
+            totalWithheld: optMoney(r, 'totalWithheld', 'payrollRuns'),
+            // Original creator ids are not exported; the importer owns
+            // the imported history.
+            createdById: auth.userId,
+            finalizedAt: dateOrNull(r.finalizedAt),
+            createdAt: date(r.createdAt),
+            updatedAt: date(r.updatedAt),
+          })),
+        });
+      }
+      if (data.payslips.length > 0) {
+        await tx.payslip.createMany({
+          data: data.payslips.map((slip) => ({
+            id: newId(slip.id as string),
+            payrollRunId: newId(slip.payrollRunId as string),
+            employeeId: newId(slip.employeeId as string),
+            employeeName: slip.employeeName as string,
+            position: slip.position as string,
+            baseSalary: reqMoney(slip, 'baseSalary', 'payslips'),
+            workedDays: slip.workedDays as number,
+            absentDays: slip.absentDays as number,
+            gross: reqMoney(slip, 'gross', 'payslips'),
+            cnss: reqMoney(slip, 'cnss', 'payslips'),
+            amo: reqMoney(slip, 'amo', 'payslips'),
+            ir: reqMoney(slip, 'ir', 'payslips'),
+            net: reqMoney(slip, 'net', 'payslips'),
+            breakdown: slip.breakdown as never,
+            createdAt: date(slip.createdAt),
+          })),
+        });
+      }
+      // Employee documents are exported as metadata only (no blob),
+      // so import intentionally recreates NO document rows: a row
+      // without its file would be a broken download. The skipped
+      // metadata count is reported in the import result counts
+      // (employeeDocumentsSkipped) so the loss is visible, and the
+      // files must be re-uploaded in the new organization.
       if (data.notifications.length > 0) {
         await tx.notification.createMany({
           data: data.notifications.map((n) => ({
@@ -1652,7 +2150,15 @@ export class BackupService {
             })(),
             params: (() => {
               const params = { ...(n.params as Row) };
-              for (const field of ['productId', 'invoiceId', 'lotId']) {
+              for (const field of [
+                'productId',
+                'invoiceId',
+                'lotId',
+                'customerId',
+                'employeeId',
+                'payrollRunId',
+                'promoCodeId',
+              ]) {
                 const value = params[field];
                 if (typeof value === 'string' && remap.has(value)) {
                   params[field] = remap.get(value);
@@ -1705,6 +2211,15 @@ export class BackupService {
       lots: data.lots.length,
       expenses: data.expenses.length,
       purchaseReceipts: data.purchaseReceipts.length,
+      promoCodes: data.promoCodes.length,
+      employees: data.employees.length,
+      attendance: data.attendance.length,
+      leaveRequests: data.leaveRequests.length,
+      payrollRuns: data.payrollRuns.length,
+      payslips: data.payslips.length,
+      // Metadata-only in the backup: never recreated (see above).
+      employeeDocuments: 0,
+      employeeDocumentsSkipped: data.employeeDocuments.length,
       notifications: data.notifications.length,
       auditEvents: data.auditEvents.length,
     };

@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from './audit.service';
 import { AuthContext, moneyNumber, moneyString } from './common';
@@ -7,6 +11,7 @@ import {
   UpdateCustomerDto,
   UpdateCustomerNotesDto,
 } from './customers.dto';
+import { allocateProportionalCents } from './promos.service';
 
 const centsOf = (value: unknown) => Math.round(moneyNumber(value) * 100);
 const moneyOfCents = (cents: number) => (cents / 100).toFixed(2);
@@ -48,6 +53,10 @@ export class CustomersService {
     );
     return customers.map((customer) => ({
       ...customer,
+      // Decimal -> 2dp string, like other money fields.
+      discountPercent: moneyString(
+        (customer as { discountPercent?: unknown }).discountPercent ?? 0,
+      ),
       orderCount: byCustomer.get(customer.id)?.orderCount ?? 0,
       totalSpent: byCustomer.get(customer.id)?.totalSpent ?? 0,
     }));
@@ -75,6 +84,19 @@ export class CustomersService {
   }
 
   async create(organizationId: string, dto: CreateCustomerDto, auth?: AuthContext) {
+    // Standing pricing is a pricing decision: MEMBER may create the
+    // customer but only ADMIN+ may attach a non-zero discount (the
+    // update endpoint is already ADMIN+ via customers:update).
+    if (
+      (dto.discountPercent ?? 0) > 0 &&
+      auth &&
+      auth.role !== 'ADMIN' &&
+      auth.role !== 'OWNER'
+    ) {
+      throw new ForbiddenException(
+        `Your role (${auth.role}) does not allow setting a customer discount.`,
+      );
+    }
     const customer = await this.prisma.customer.create({
       data: {
         organizationId,
@@ -83,12 +105,23 @@ export class CustomersService {
         phone: dto.phone ?? null,
         address: dto.address ?? null,
         notes: normalizeNotes(dto.notes),
+        discountPercent: moneyString(dto.discountPercent ?? 0),
       },
     });
     await this.audit.recordFor(auth, organizationId, 'customer.create', 'customer', customer.id, {
       name: customer.name,
+      discountPercent: moneyString(
+        (customer as { discountPercent?: unknown }).discountPercent ?? 0,
+      ),
     });
-    return { ...customer, orderCount: 0, totalSpent: 0 };
+    return {
+      ...customer,
+      discountPercent: moneyString(
+        (customer as { discountPercent?: unknown }).discountPercent ?? 0,
+      ),
+      orderCount: 0,
+      totalSpent: 0,
+    };
   }
 
   private async findInOrg(organizationId: string, id: string) {
@@ -107,6 +140,9 @@ export class CustomersService {
     if (dto.phone !== undefined) data.phone = dto.phone;
     if (dto.address !== undefined) data.address = dto.address;
     if (dto.notes !== undefined) data.notes = normalizeNotes(dto.notes);
+    if (dto.discountPercent !== undefined) {
+      data.discountPercent = moneyString(dto.discountPercent);
+    }
     const customer = await this.prisma.customer.update({
       where: { id },
       data,
@@ -155,9 +191,11 @@ export class CustomersService {
    * returns + a merged timeline. Tenant-scoped; cross-tenant is 404.
    *
    * Money definitions (all integer cents, serialised as 2dp strings):
-   * - Order totals are HT (SalesOrder.total). An order's TTC is its
-   *   active (non-CANCELLED) invoice totalTtc when invoiced, else
-   *   computed per line as lineHt + round(lineHt x taxRate%) at the
+   * - Order totals are HT after discount (SalesOrder.total). An
+   *   order's TTC is its active (non-CANCELLED) invoice totalTtc when
+   *   invoiced, else computed per line on the DISCOUNTED line HT
+   *   (order discount allocated largest-remainder, as invoicing) as
+   *   lineHt + round(lineHt x taxRate%) at the
    *   product's CURRENT taxRate (the invoice/returns convention) —
    *   so uninvoiced TTC is an estimate until invoicing freezes it.
    * - ordersCount / totalSpentHt / totalSpentTtc / first/lastOrderAt /
@@ -187,6 +225,7 @@ export class CustomersService {
         include: {
           items: {
             select: {
+              id: true,
               productId: true,
               quantity: true,
               lineTotal: true,
@@ -241,8 +280,23 @@ export class CustomersService {
     const orderTtcCents = (order: (typeof orders)[number]): number => {
       const invoice = activeInvoiceByOrder.get(order.id);
       if (invoice) return centsOf(invoice.totalTtc);
-      return order.items.reduce((sum, item) => {
-        const lineHtCents = centsOf(item.lineTotal);
+      // Uninvoiced estimate: allocate the order discount over lines
+      // (same largest-remainder rule as invoicing) and charge TVA on
+      // the discounted HT, so a discounted order is not overstated.
+      const sortedItems = [...order.items].sort((a, b) =>
+        String(a.id).localeCompare(String(b.id)),
+      );
+      const gross = sortedItems.map((item) => centsOf(item.lineTotal));
+      const discountCents = Math.min(
+        gross.reduce((sum, cents) => sum + cents, 0),
+        Math.max(
+          0,
+          centsOf((order as { discountTotal?: unknown }).discountTotal ?? 0),
+        ),
+      );
+      const allocation = allocateProportionalCents(gross, discountCents);
+      return sortedItems.reduce((sum, item, index) => {
+        const lineHtCents = gross[index] - allocation[index];
         const taxRate = taxRateByProduct.get(item.productId) ?? 20;
         return sum + lineHtCents + Math.round((lineHtCents * taxRate) / 100);
       }, 0);
@@ -328,6 +382,11 @@ export class CustomersService {
         status: order.status,
         total: moneyString(order.total),
         totalHt: moneyString(order.total),
+        discountTotal: moneyString(
+          (order as { discountTotal?: unknown }).discountTotal ?? 0,
+        ),
+        discountLabel:
+          (order as { discountLabel?: string | null }).discountLabel ?? null,
         totalTtc: moneyOfCents(orderTtcCents(order)),
         itemsCount: order.items.length,
         totalQuantity: order.items.reduce((sum, i) => sum + i.quantity, 0),
@@ -355,6 +414,12 @@ export class CustomersService {
         status: invoice.status,
         orderId: invoice.orderId,
         subtotalHt: moneyString(invoice.subtotalHt),
+        discountHt: moneyString(
+          (invoice as { discountHt?: unknown }).discountHt ?? 0,
+        ),
+        discountLabel:
+          (invoice as { discountLabel?: string | null }).discountLabel ??
+          null,
         totalTva: moneyString(invoice.totalTva),
         totalTtc: moneyString(invoice.totalTtc),
         creditTtc: moneyOfCents(creditCents),
@@ -473,6 +538,9 @@ export class CustomersService {
         phone: customer.phone ?? null,
         address: customer.address ?? null,
         notes: customer.notes ?? null,
+        discountPercent: moneyString(
+          (customer as { discountPercent?: unknown }).discountPercent ?? 0,
+        ),
         archivedAt: customer.archivedAt ?? null,
         createdAt: customer.createdAt,
         updatedAt: customer.updatedAt,

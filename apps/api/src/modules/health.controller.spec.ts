@@ -14,6 +14,11 @@ describe('HealthController', () => {
     const result = await controller.check();
     expect(result.status).toBe('ok');
     expect(result.database).toBe('ok');
+    // Additive detailed fields; original fields above stay compatible.
+    expect(typeof result.version).toBe('string');
+    expect(result.uptimeSeconds).toBeGreaterThanOrEqual(0);
+    expect(result.databaseMs).toBeGreaterThanOrEqual(0);
+    expect(result.timestamp).toBeDefined();
     expect(prisma.$queryRaw).toHaveBeenCalled();
   });
 

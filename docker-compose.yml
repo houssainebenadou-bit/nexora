@@ -31,6 +31,9 @@ services:
       # The API proxies AI questions to the AI service; the browser
       # never calls it directly.
       AI_SERVICE_URL: http://ai-service:8000
+      # REQUIRED (random, >= 16 chars, same value on ai-service) when
+      # GEMINI_API_KEY is set: the AI service refuses copilot requests
+      # without it. Generate: openssl rand -hex 32
       AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:-}
       # Set to "true" behind HTTPS so the refresh cookie is Secure.
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
@@ -56,8 +59,12 @@ services:
       # Put a real key only in your local .env, never in git.
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-}
+      # Same shared secret as the api service (see above).
       AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:-}
-    ports: ["${AI_PORT:-8000}:8000"]
+    # Localhost only: the API reaches this service over the internal
+    # Compose network; never publish it to the LAN/internet (anyone
+    # who could reach it could try to spend the Gemini quota).
+    ports: ["127.0.0.1:${AI_PORT:-8000}:8000"]
 
 volumes:
   postgres_data:

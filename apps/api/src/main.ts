@@ -5,6 +5,7 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './modules/app.module';
 import { getJwtSecret } from './modules/auth.crypto';
 import { corsOrigins } from './modules/cors';
+import { installObservability } from './modules/observability';
 
 export { corsOrigins };
 
@@ -16,6 +17,10 @@ async function bootstrap() {
     bodyParser: false,
   });
   app.setGlobalPrefix('api');
+  // Structured JSON request logs + request ids + GET /api/metrics
+  // (METRICS_TOKEN-guarded) + global exception logging. The Vercel
+  // serverless entry (api/index.ts) must call this too.
+  installObservability(app);
   // Explicit origin allow-list + credentials for the refresh cookie.
   app.enableCors({ origin: corsOrigins(), credentials: true });
   // Product import sends up to 500 rows; backup import up to 20k rows.

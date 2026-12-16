@@ -90,6 +90,13 @@ same file sets listed at the end of this document).
 
    Do **not** set `AI_SERVICE_URL` / `AI_INTERNAL_TOKEN` (no AI
    service in this shape) and do not set `PORT` (serverless).
+   `TRUST_PROXY` is not needed either: on Vercel the API automatically
+   trusts the platform-set `X-Forwarded-For` first hop for auth rate
+   limiting. (Self-hosting the FastAPI relay instead? Then
+   `AI_INTERNAL_TOKEN` is **required** — random, ≥ 16 chars, same value
+   on API and AI service — whenever the AI service has a
+   `GEMINI_API_KEY`; without it the service fails closed with `503`,
+   and its port must not be published beyond localhost.)
 3. Deploy. The build command in `apps/api/vercel.json` runs, in
    order: `prisma generate`, then — **only if `DIRECT_URL` is set** —
    `prisma migrate deploy && prisma db seed`, then `nest build` as a
@@ -218,9 +225,11 @@ window so no localhost cookies interfere:
   bandwidth/function-invocation quotas. Neon free tier has storage
   and compute-hour caps; the demo dataset is far below them, but a
   public demo login means strangers can create data — see below.
-- **In-memory state.** Rate limiting (AI copilot) and caches are
-  per-function-instance; with several warm instances the effective
-  limit is looser. Fine for a demo, not a production control.
+- **Rate-limit state.** The AI copilot limit (10/min/user) is counted
+  in PostgreSQL, so it holds across function instances. Auth
+  login/register limits are in-memory per instance, so with several
+  warm instances their effective limit is looser. Fine for a demo, not
+  a production control.
 - **The demo account is public knowledge.** Anyone who knows the URL
   and reads the README can log in as `demo@nexora.local`. Treat all
   demo data as public and disposable; never put real business data
@@ -343,3 +352,76 @@ Not needed on Vercel (exclude or leave; ignored): `Dockerfile`,
   a `tsconfig.build.json` excluding `api`, `prisma` and specs (and
   point `nest-cli.json`/`nest build` at it) before relying on the
   Docker path again.
+
+## Observability (v0.6.0)
+
+- **Structured JSON request logs** on stdout (Vercel function logs /
+  Docker logs): one line per request with `ts, level, msg:"request",
+  requestId, method, path, status, durationMs`. Query strings, bodies,
+  headers and tokens are never logged. `/api/health` and
+  `/api/metrics` are counted but not logged (no health-check spam).
+  Exceptions log a similar `msg:"exception"` line with the error
+  class name only (messages can embed user data).
+- **Request ids:** an inbound `x-request-id` (sane charset, ≤128
+  chars) is honoured, otherwise one is minted; it is always returned
+  in the `x-request-id` response header. Quote it when reporting a
+  bug so the log line can be found.
+- **Health:** `GET /api/health` keeps its original fields
+  (`status, service, database, timestamp`) and adds `version`
+  (`APP_VERSION` env, else package version), `uptimeSeconds` and
+  `databaseMs`. Still public, still `503` + `database:"unreachable"`
+  when the DB ping fails.
+- **Metrics:** `GET /api/metrics` returns in-memory counters
+  (requests by status class, 5xx count, latency histogram buckets,
+  uptime). Guarded by the `METRICS_TOKEN` env var:
+  `Authorization: Bearer <METRICS_TOKEN>`. **Unset token ⇒ the
+  endpoint answers 404** (disabled, not advertised); wrong token ⇒
+  401. Set a long random token (`openssl rand -hex 32`) in the API
+  project env to enable it. Counters are per warm instance and reset
+  on cold start — a smoke signal, not a metrics platform; ship the
+  JSON logs to a real aggregator before relying on either.
+- Wiring note: `installObservability(app)` must be called in **both**
+  entry points (`apps/api/src/main.ts` and the Vercel serverless
+  entry `apps/api/api/index.ts`).
+
+## Backups (v0.6.0)
+
+Three layers, in increasing order of seriousness:
+
+1. **App-level JSON export** (existing): owner-only organization
+   export/import in the UI. Portable, but not a database backup.
+2. **pg_dump automation** (new): `scripts/backup-db.sh` dumps via a
+   **direct** (non-pooled) `DATABASE_URL` to a timestamped custom-
+   format file, optionally uploading to `BACKUP_S3_URI` (AWS CLI).
+   `scripts/restore-db.sh` restores it behind a typed confirmation.
+   The GitHub workflow `.github/workflows/db-backup.yml` runs it
+   weekly (Sun 03:17 UTC) + on manual dispatch, uploading the dump
+   as a 30-day artifact — **only if the `DATABASE_URL_BACKUP`
+   repository secret is set** (direct connection string); without
+   the secret it skips gracefully and backs up nothing. Artifacts
+   are downloadable by anyone with repo access and expire: for real
+   business data, configure the S3 upload (repo variable
+   `BACKUP_S3_URI` + `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`
+   secrets + `AWS_DEFAULT_REGION` variable) or rely on layer 3.
+   The current demo holds fictional data, so enabling this is
+   optional until real data exists.
+3. **Neon-native**: branch-as-restore-point before schema changes
+   (see Rollback notes) and, on paid plans, point-in-time restore.
+
+Restore drill (do it once before trusting any of this): restore the
+latest dump into a **fresh** Neon branch/database with
+`scripts/restore-db.sh`, point a preview API at it, check
+`/api/health` and log in. A backup never restored is a hope, not a
+backup.
+
+## Row-Level Security (v0.6.0)
+
+RLS policies ship in migration `20261216151000_rls` and
+`PrismaService.withOrganization()` sets the org GUC, but enforcement
+is **not active** in the current deployment (app connects as table
+owner; policy is permissive when the GUC is unset). App-level
+`organizationId` scoping remains the isolation guarantee. The exact
+activation steps (non-owner role, grants, `DATABASE_URL` switch,
+verification queries, FORCE consideration) are in
+[docs/RLS.md](RLS.md) — do not describe RLS as enforced until they
+are done and verified.

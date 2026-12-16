@@ -102,6 +102,10 @@ model Organization {
   purchaseReceipts PurchaseReceipt[]
   notifications  Notification[]
   auditEvents    AuditEvent[]
+  promoCodes     PromoCode[]
+  employees      Employee[]
+  payrollRuns    PayrollRun[]
+  employeeDocuments EmployeeDocument[]
 }
 
 model User {
@@ -112,10 +116,17 @@ model User {
   // Plain id (no FK) to avoid a User <-> Organization relation cycle;
   // it is only a hint and is always re-validated against Membership.
   lastOrganizationId String?
+  // Set when the user proves control of the email (verification link).
+  // Login is NOT blocked while unverified (demo/seed users are seeded
+  // verified); the flag is surfaced in the UI and required for
+  // sensitive account actions documented in README.
+  emailVerifiedAt    DateTime?
   createdAt          DateTime       @default(now())
   updatedAt          DateTime       @updatedAt
   memberships        Membership[]
   refreshTokens      RefreshToken[]
+  aiRateLimit        AiRateLimit?
+  authTokens         AuthToken[]
 }
 
 model Membership {
@@ -225,11 +236,15 @@ model Customer {
   address        String?
   // Free-text internal notes (Customer 360); capped at 5000 chars in DTOs.
   notes          String?
+  // Standing customer pricing: percent discount applied to orders
+  // when no promo code is used (0-90, validated in DTOs).
+  discountPercent Decimal @default(0) @db.Decimal(5, 2)
   archivedAt     DateTime?
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
   orders         SalesOrder[]
   customerReturns CustomerReturn[]
+  promoCodes     PromoCode[]
 
   @@index([organizationId, archivedAt])
   @@index([organizationId, name])
@@ -247,7 +262,15 @@ model SalesOrder {
   warehouseId    String?
   warehouse      Warehouse?       @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
   status         OrderStatus      @default(CONFIRMED)
+  // HT total AFTER discount (what invoices/treasury book).
   total          Decimal          @db.Decimal(12, 2)
+  // HT discount magnitude (promo code or customer pricing); the
+  // pre-discount subtotal is total + discountTotal. Snapshots so
+  // history survives promo edits/deletion.
+  discountTotal  Decimal          @default(0) @db.Decimal(12, 2)
+  discountLabel  String?
+  promoCodeId    String?
+  promoCode      PromoCode?       @relation(fields: [promoCodeId], references: [id], onDelete: SetNull)
   idempotencyKey String
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
@@ -398,6 +421,9 @@ model Invoice {
   paidAt           DateTime?
   status           InvoiceStatus @default(ISSUED)
   subtotalHt       Decimal       @db.Decimal(12, 2)
+  // HT discount already deducted from subtotalHt (snapshot from order).
+  discountHt       Decimal       @default(0) @db.Decimal(12, 2)
+  discountLabel    String?
   totalTva         Decimal       @db.Decimal(12, 2)
   totalTtc         Decimal       @db.Decimal(12, 2)
   // Frozen snapshots: later edits to customer/organization/product must
@@ -666,4 +692,255 @@ model CustomerReturnCounter {
   lastNumber     Int          @default(0)
 
   @@id([organizationId, year])
+}
+
+// DB-backed AI copilot rate limit (10 questions/minute/user), shared
+// across API instances — unlike the previous in-memory counter, which
+// reset per serverless instance. One row per user; the service
+// atomically increments/resets it with a single upsert. Operational
+// state only: never included in organization backups.
+model AiRateLimit {
+  userId      String   @id
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Start of the current fixed one-minute window (UTC, minute-aligned).
+  windowStart DateTime
+  count       Int      @default(0)
+  updatedAt   DateTime @updatedAt
+
+  @@index([windowStart])
+}
+
+// ------------------------------------------------------------------
+// v0.6.0 additions
+// ------------------------------------------------------------------
+
+enum AuthTokenPurpose {
+  PASSWORD_RESET
+  EMAIL_VERIFICATION
+}
+
+// Single-use, expiring, hashed auth tokens (password reset / email
+// verification). Raw token only ever travels by email; DB stores its
+// SHA-256 hex. Never included in backups or data exports.
+model AuthToken {
+  id        String           @id @default(cuid())
+  userId    String
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  purpose   AuthTokenPurpose
+  tokenHash String           @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime         @default(now())
+
+  @@index([userId, purpose, usedAt])
+  @@index([expiresAt])
+}
+
+// DB-backed auth rate-limit counters (login/register), shared across
+// API instances. Key is a SHA-256 of the limiter bucket (ip/email
+// pair) so no raw emails/IPs are stored. Operational state only:
+// never included in backups.
+model AuthRateLimit {
+  key         String   @id
+  windowStart DateTime
+  count       Int      @default(0)
+  updatedAt   DateTime @updatedAt
+
+  @@index([windowStart])
+}
+
+enum PromoType {
+  PERCENT
+  FIXED
+}
+
+// Promo code / customer-specific pricing code. Discount is HT;
+// TVA is computed on the discounted HT per invoice line.
+model PromoCode {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  code           String
+  type           PromoType
+  // PERCENT: 0-90. FIXED: HT amount in MAD.
+  value          Decimal      @db.Decimal(12, 2)
+  minSubtotalHt  Decimal?     @db.Decimal(12, 2)
+  maxUses        Int?
+  usedCount      Int          @default(0)
+  validFrom      DateTime?
+  validUntil     DateTime?
+  active         Boolean      @default(true)
+  // Optional: restrict to one customer (customer pricing).
+  customerId     String?
+  customer       Customer?    @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  orders         SalesOrder[]
+
+  @@unique([organizationId, code])
+  @@index([organizationId, active])
+}
+
+enum ContractType {
+  CDI
+  CDD
+  STAGE
+  FREELANCE
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LEAVE
+  SICK
+}
+
+enum LeaveType {
+  ANNUAL
+  SICK
+  UNPAID
+  OTHER
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum PayrollStatus {
+  DRAFT
+  FINALIZED
+}
+
+model Employee {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  firstName      String
+  lastName       String
+  email          String?
+  phone          String?
+  // Moroccan national id (CIN), optional.
+  cin            String?
+  position       String
+  department     String?
+  contractType   ContractType @default(CDI)
+  hireDate       DateTime
+  endDate        DateTime?
+  // Monthly gross base salary (MAD) before CNSS/AMO/IR.
+  baseSalary     Decimal      @db.Decimal(12, 2)
+  // Dependents for IR family allowance (charges de famille).
+  dependents     Int          @default(0)
+  archivedAt     DateTime?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  attendance     Attendance[]
+  leaveRequests  LeaveRequest[]
+  payslips       Payslip[]
+  documents      EmployeeDocument[]
+
+  @@index([organizationId, archivedAt])
+  @@index([organizationId, lastName])
+}
+
+model Attendance {
+  id             String           @id @default(cuid())
+  organizationId String
+  employeeId     String
+  employee       Employee         @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  // Date-only semantics (UTC midnight).
+  date           DateTime
+  status         AttendanceStatus @default(PRESENT)
+  note           String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@unique([employeeId, date])
+  @@index([organizationId, date])
+}
+
+model LeaveRequest {
+  id             String      @id @default(cuid())
+  organizationId String
+  employeeId     String
+  employee       Employee    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  type           LeaveType   @default(ANNUAL)
+  startDate      DateTime
+  endDate        DateTime
+  status         LeaveStatus @default(PENDING)
+  reason         String?
+  // Plain user id (no FK), like PurchaseOrder.createdById.
+  decidedById    String?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  @@index([organizationId, status])
+  @@index([employeeId, startDate])
+}
+
+model PayrollRun {
+  id             String        @id @default(cuid())
+  organizationId String
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  periodYear     Int
+  periodMonth    Int
+  status         PayrollStatus @default(DRAFT)
+  totalGross     Decimal       @default(0) @db.Decimal(12, 2)
+  totalNet       Decimal       @default(0) @db.Decimal(12, 2)
+  // Employee-side CNSS+AMO+IR withheld.
+  totalWithheld  Decimal       @default(0) @db.Decimal(12, 2)
+  createdById    String
+  finalizedAt    DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  payslips       Payslip[]
+
+  @@unique([organizationId, periodYear, periodMonth])
+  @@index([organizationId, status])
+}
+
+model Payslip {
+  id           String     @id @default(cuid())
+  payrollRunId String
+  payrollRun   PayrollRun @relation(fields: [payrollRunId], references: [id], onDelete: Cascade)
+  employeeId   String
+  employee     Employee   @relation(fields: [employeeId], references: [id])
+  // Frozen calculation snapshot (inputs + breakdown); later employee
+  // edits never change an issued payslip.
+  employeeName String
+  position     String
+  baseSalary   Decimal    @db.Decimal(12, 2)
+  workedDays   Int
+  absentDays   Int
+  gross        Decimal    @db.Decimal(12, 2)
+  cnss         Decimal    @db.Decimal(12, 2)
+  amo          Decimal    @db.Decimal(12, 2)
+  ir           Decimal    @db.Decimal(12, 2)
+  net          Decimal    @db.Decimal(12, 2)
+  breakdown    Json
+  createdAt    DateTime   @default(now())
+
+  @@unique([payrollRunId, employeeId])
+  @@index([employeeId])
+}
+
+// Employee document: small files stored as DB blobs (capped in DTOs,
+// 2 MB) behind a storage abstraction so an object store can replace
+// it later. Blob bytes are never included in JSON org backups
+// (metadata only is exported; see backup service).
+model EmployeeDocument {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employeeId     String
+  employee       Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  name           String
+  mimeType       String
+  sizeBytes      Int
+  data           Bytes
+  uploadedById   String
+  createdAt      DateTime     @default(now())
+
+  @@index([organizationId, employeeId])
 }

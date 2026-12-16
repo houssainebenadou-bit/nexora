@@ -14,6 +14,12 @@ import {
 } from './common';
 import { CreateOrderDto } from './orders.dto';
 import {
+  computeCustomerDiscountCents,
+  customerDiscountLabel,
+  moneyOfCents,
+  resolveAndClaimPromo,
+} from './promos.service';
+import {
   decrementLevel,
   ensureDefaultWarehouse,
   incrementLevel,
@@ -24,13 +30,22 @@ import { LotAllocation, consumeFefo, restoreAllocations } from './lots';
 /** Serialise an order with its items; money fields are 2-decimal strings. */
 export function orderView(order: Record<string, unknown>) {
   const items = (order.items as Record<string, unknown>[] | undefined) ?? [];
+  const discountCents = Math.round(
+    moneyNumber(order.discountTotal ?? 0) * 100,
+  );
+  const totalCents = Math.round(moneyNumber(order.total) * 100);
   return {
     id: order.id,
     customerId: order.customerId,
     customerName: order.customerName,
     warehouseId: order.warehouseId ?? null,
     status: order.status,
+    // HT total AFTER discount; subtotal is the pre-discount HT.
     total: moneyString(order.total),
+    subtotal: moneyOfCents(totalCents + discountCents),
+    discountTotal: moneyOfCents(discountCents),
+    discountLabel: order.discountLabel ?? null,
+    promoCodeId: order.promoCodeId ?? null,
     items: items.map((item) => ({
       id: item.id,
       productId: item.productId,
@@ -77,7 +92,10 @@ export class OrdersService {
    * with atomic conditional decrements on BOTH the warehouse level and
    * the cached product total (any insufficient item rolls the whole
    * order back), prices and costs are snapshotted, totals are computed
-   * server-side in integer cents. Replaying the same idempotencyKey
+   * server-side in integer cents. An optional promo code (else the
+   * customer's discountPercent) discounts the HT subtotal; total is
+   * stored after discount with a discountTotal/discountLabel snapshot.
+   * Replaying the same idempotencyKey
    * returns the existing order (replayed=true → HTTP 200) without
    * decrementing again.
    */
@@ -155,6 +173,39 @@ export class OrdersService {
           };
         });
 
+        // Discount (HT, on the pre-discount subtotal): an explicit
+        // promo code is resolved and claimed inside this transaction
+        // (conditional usedCount increment — see promos.service), so
+        // any later failure rolls the claim back and an idempotency
+        // replay can never claim twice. Without a code, the
+        // customer's standing discountPercent applies. Never both.
+        const subtotalCents = totalCents;
+        let discountCents = 0;
+        let discountLabel: string | null = null;
+        let promoCodeId: string | null = null;
+        const promoCode = dto.promoCode?.trim();
+        if (promoCode) {
+          const claimed = await resolveAndClaimPromo(tx as never, {
+            organizationId,
+            code: promoCode,
+            customerId: customer.id,
+            subtotalCents,
+          });
+          discountCents = claimed.discountCents;
+          discountLabel = claimed.label;
+          promoCodeId = claimed.promo.id;
+        } else {
+          discountCents = computeCustomerDiscountCents(
+            (customer as { discountPercent?: unknown }).discountPercent,
+            subtotalCents,
+          );
+          if (discountCents > 0) {
+            discountLabel = customerDiscountLabel(
+              (customer as { discountPercent?: unknown }).discountPercent,
+            );
+          }
+        }
+
         const allocationsByProduct = new Map<string, LotAllocation[]>();
         for (const line of lines) {
           const product = byId.get(line.productId)!;
@@ -214,7 +265,12 @@ export class OrdersService {
             customerName: customer.name,
             warehouseId: warehouse.id,
             status: 'CONFIRMED',
-            total: (totalCents / 100).toFixed(2),
+            // HT after discount; pre-discount subtotal is
+            // total + discountTotal.
+            total: moneyOfCents(subtotalCents - discountCents),
+            discountTotal: moneyOfCents(discountCents),
+            discountLabel,
+            promoCodeId,
             idempotencyKey: dto.idempotencyKey,
             items: { create: itemRows },
           },
@@ -236,6 +292,13 @@ export class OrdersService {
       await this.audit.recordFor(auth, organizationId, 'order.create', 'sales_order', order.id, {
         customerId: dto.customerId,
         total: moneyString(order.total),
+        discountTotal: moneyString(
+          (order as { discountTotal?: unknown }).discountTotal ?? 0,
+        ),
+        discountLabel:
+          (order as { discountLabel?: string | null }).discountLabel ?? null,
+        promoCodeId:
+          (order as { promoCodeId?: string | null }).promoCodeId ?? null,
         warehouseId: order.warehouseId ?? null,
       });
       this.alerts.scheduleEvaluate(organizationId);
@@ -301,6 +364,25 @@ export class OrdersService {
           }),
           cancelled: false,
         };
+      }
+
+      // Restore the promo use exactly once: this point is only
+      // reached by the caller that won the CONFIRMED -> CANCELLED
+      // transition above, so a repeated/concurrent cancel (no-op
+      // paths return earlier) cannot decrement twice. Guarded
+      // usedCount > 0; a deleted promo has promoCodeId null (FK
+      // SetNull) and nothing to restore.
+      const promoCodeId = (existing as { promoCodeId?: string | null })
+        .promoCodeId;
+      if (
+        promoCodeId &&
+        typeof (tx as { promoCode?: { updateMany?: unknown } }).promoCode
+          ?.updateMany === 'function'
+      ) {
+        await tx.promoCode.updateMany({
+          where: { id: promoCodeId, organizationId, usedCount: { gt: 0 } },
+          data: { usedCount: { decrement: 1 } },
+        });
       }
 
       // Restore to the fulfilment warehouse even if it has since been

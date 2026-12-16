@@ -119,6 +119,58 @@ describe('DashboardService.summary', () => {
     });
   });
 
+  it('margin30d is net of promo discount; totals.revenue (order.total) is not double-subtracted', async () => {
+    const today = new Date();
+    const prisma = {
+      product: { findMany: jest.fn().mockResolvedValue([]) },
+      customer: { count: jest.fn().mockResolvedValue(1) },
+      salesOrder: {
+        // Σ order.total: already HT after the 110 discount.
+        aggregate: jest
+          .fn()
+          .mockResolvedValue({ _count: { _all: 1 }, _sum: { total: '990.00' } }),
+        findMany: jest.fn(async (args: { select?: unknown }) =>
+          args.select
+            ? [
+                {
+                  id: 'o1',
+                  discountTotal: '110.00',
+                  items: [
+                    { quantity: 1, lineTotal: '1000.00', costPrice: '400.00' },
+                    { quantity: 1, lineTotal: '100.00', costPrice: '50.00' },
+                  ],
+                },
+              ]
+            : [
+                {
+                  id: 'o1',
+                  customerId: 'cu1',
+                  customerName: 'Sara',
+                  status: 'CONFIRMED',
+                  total: '990.00',
+                  discountTotal: '110.00',
+                  createdAt: today,
+                  items: [],
+                },
+              ],
+        ),
+      },
+      stockMovement: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+    const service = new DashboardService(prisma as never);
+    const summary = await service.summary(ORG_ID);
+    // Gross lines 1100 - 110 discount = 990; cost 450; margin 540.
+    expect(summary.margin30d).toEqual({
+      revenue: 990,
+      cost: 450,
+      margin: 540,
+      marginPct: 54.55,
+      orders: 1,
+    });
+    expect(summary.totals.revenue).toBe(990);
+    expect(summary.totals.orders).toBe(1);
+  });
+
   it('handles an empty organization with zero-filled buckets', async () => {
     const prisma = {
       product: { findMany: jest.fn().mockResolvedValue([]) },

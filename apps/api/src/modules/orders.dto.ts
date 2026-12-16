@@ -42,6 +42,18 @@ export class CreateOrderDto {
   @Type(() => OrderItemDto)
   items!: OrderItemDto[];
 
+  /**
+   * Optional promo code (case-insensitive). When present it must be
+   * usable or the order is rejected (400 with a PROMO_* code); it
+   * replaces the customer's standing discountPercent (no stacking).
+   * Absent/empty = customer pricing applies if configured.
+   */
+  @trim()
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  promoCode?: string;
+
   /** Fulfilment warehouse (default warehouse if absent). */
   @trim()
   @IsOptional()

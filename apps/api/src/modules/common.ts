@@ -51,7 +51,11 @@ export type Permission =
   | 'expenses:create'
   | 'expenses:manage'
   | 'audit:read'
-  | 'backup:manage';
+  | 'backup:manage'
+  | 'hr:read'
+  | 'hr:manage'
+  | 'promos:read'
+  | 'promos:manage';
 
 const MEMBER_PERMISSIONS: Permission[] = [
   'read',
@@ -69,6 +73,10 @@ const MEMBER_PERMISSIONS: Permission[] = [
   'delivery-notes:create',
   'returns:create',
   'expenses:create',
+  // Salary data: MEMBER+ only, never VIEWER.
+  'hr:read',
+  // Promo codes are pricing secrets: MEMBER+ only.
+  'promos:read',
 ];
 
 const ADMIN_PERMISSIONS: Permission[] = [
@@ -93,6 +101,8 @@ const ADMIN_PERMISSIONS: Permission[] = [
   'returns:cancel',
   'expenses:manage',
   'audit:read',
+  'hr:manage',
+  'promos:manage',
 ];
 
 export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {

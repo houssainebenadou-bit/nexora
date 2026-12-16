@@ -1,0 +1,37 @@
+# Dependency updates (v0.6.0 item 17). Weekly, grouped minor/patch so
+# the PR volume stays reviewable; majors arrive individually.
+# NOTE: Dependabot only runs once this file is on the default branch
+# of the GitHub repository.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /apps/api
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      api-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /apps/web
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      web-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: pip
+    directory: /apps/ai-service
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      ai-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

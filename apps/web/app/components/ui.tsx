@@ -16,6 +16,8 @@ export type SectionId =
   | "treasury"
   | "reports"
   | "ai"
+  | "hr"
+  | "account"
   | "settings";
 
 export interface SectionProps {

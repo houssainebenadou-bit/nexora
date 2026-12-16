@@ -1,8 +1,9 @@
 import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from './audit.service';
-import { AuthContext } from './common';
+import { AuthContext, moneyNumber, roundMoney } from './common';
 import { DashboardService } from './dashboard.service';
+import { allocateProportionalCents } from './promos.service';
 import { AskAiDto } from './ai.dto';
 import {
   AI_TOOL_NAMES,
@@ -107,7 +108,6 @@ interface AiContext {
  */
 @Injectable()
 export class AiService {
-  private readonly askTimestamps = new Map<string, number[]>();
   private statusCache: { mode: 'gemini' | 'not_configured'; at: number } | null =
     null;
 
@@ -180,26 +180,52 @@ export class AiService {
     return { mode, ...capabilities };
   }
 
-  private assertRateLimit(userId: string) {
-    const now = Date.now();
-    const recent = (this.askTimestamps.get(userId) ?? []).filter(
-      (t) => now - t < 60_000,
-    );
-    if (recent.length >= RATE_LIMIT_PER_MINUTE) {
-      this.askTimestamps.set(userId, recent);
+  /**
+   * DB-backed fixed-window rate limit (10 questions/minute/user),
+   * shared across API instances. One atomic upsert increments the
+   * counter, resetting it when the stored window is stale, so
+   * concurrent requests on different instances cannot race past the
+   * limit. Fixed (minute-aligned) windows mean a burst straddling a
+   * minute boundary can briefly reach 2x the limit; acceptable for a
+   * quota guard. Fails closed (503) if the counter cannot be read —
+   * never spend Gemini quota uncounted.
+   */
+  private async assertRateLimit(userId: string): Promise<void> {
+    const windowStart = new Date(Math.floor(Date.now() / 60_000) * 60_000);
+    let rows: { count: number }[];
+    try {
+      rows = await this.prisma.$queryRaw<{ count: number }[]>`
+        INSERT INTO "AiRateLimit" ("userId", "windowStart", "count", "updatedAt")
+        VALUES (${userId}, ${windowStart}, 1, NOW())
+        ON CONFLICT ("userId") DO UPDATE SET
+          "count" = CASE
+            WHEN "AiRateLimit"."windowStart" < ${windowStart} THEN 1
+            ELSE "AiRateLimit"."count" + 1
+          END,
+          "windowStart" = CASE
+            WHEN "AiRateLimit"."windowStart" < ${windowStart} THEN ${windowStart}
+            ELSE "AiRateLimit"."windowStart"
+          END,
+          "updatedAt" = NOW()
+        RETURNING "count"`;
+    } catch {
+      throw new HttpException(
+        'AI copilot temporarily unavailable. Please try again shortly.',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+    if ((rows[0]?.count ?? 0) > RATE_LIMIT_PER_MINUTE) {
       throw new HttpException(
         'Too many AI questions. Please wait a minute.',
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }
-    recent.push(now);
-    this.askTimestamps.set(userId, recent);
   }
 
   /** Bounded tenant summary sent to the AI service (no personal data
    *  beyond aggregate counts; product names/SKUs only). */
   private async buildSummary(organizationId: string) {
-    const [summary, topSellers] = await Promise.all([
+    const [summary, topSellers, discountedOrders] = await Promise.all([
       this.dashboard.summary(organizationId),
       this.prisma.salesOrderItem.groupBy({
         by: ['productId', 'productName', 'sku'],
@@ -210,7 +236,55 @@ export class AiService {
         orderBy: { _sum: { quantity: 'desc' } },
         take: 5,
       }),
+      // groupBy sums pre-discount lineTotal (order.total is after
+      // discount, lineTotal is not); fetch only discounted orders to
+      // net each product's allocated discount share out of the
+      // top-sellers revenue below. Guarded so a partial fake without
+      // findMany degrades to gross instead of breaking the summary.
+      typeof this.prisma.salesOrder.findMany === 'function'
+        ? this.prisma.salesOrder.findMany({
+            where: { organizationId, status: 'CONFIRMED', discountTotal: { gt: 0 } },
+            select: {
+              discountTotal: true,
+              items: {
+                select: {
+                  id: true,
+                  productId: true,
+                  productName: true,
+                  sku: true,
+                  lineTotal: true,
+                },
+              },
+            },
+          })
+        : Promise.resolve([]),
     ]);
+    const centsOf = (value: unknown) => Math.round(moneyNumber(value) * 100);
+    const discountByProduct = new Map<string, number>();
+    for (const order of discountedOrders) {
+      const gross = order.items.map((item) => centsOf(item.lineTotal));
+      const discountCents = Math.min(
+        gross.reduce((sum, value) => sum + value, 0),
+        Math.max(0, centsOf(order.discountTotal ?? 0)),
+      );
+      // Same largest-remainder, item-id-sorted allocation as
+      // invoices/return credits.
+      const sortedIndexes = order.items
+        .map((item, index) => ({ id: String(item.id ?? ''), index }))
+        .sort((a, b) => a.id.localeCompare(b.id));
+      const allocation = allocateProportionalCents(
+        sortedIndexes.map(({ index }) => gross[index]),
+        discountCents,
+      );
+      sortedIndexes.forEach(({ index }, position) => {
+        const item = order.items[index];
+        const key = `${item.productId}\0${item.productName}\0${item.sku}`;
+        discountByProduct.set(
+          key,
+          (discountByProduct.get(key) ?? 0) + allocation[position],
+        );
+      });
+    }
     let topAlerts: { type: string; severity: string; params: unknown }[] = [];
     try {
       topAlerts = await this.prisma.notification.findMany({
@@ -241,7 +315,13 @@ export class AiService {
         name: t.productName,
         sku: t.sku,
         quantitySold: t._sum.quantity ?? 0,
-        revenue: Number(t._sum.lineTotal ?? 0),
+        revenue: roundMoney(
+          (centsOf(t._sum.lineTotal ?? 0) -
+            (discountByProduct.get(
+              `${t.productId}\0${t.productName}\0${t.sku}`,
+            ) ?? 0)) /
+            100,
+        ),
       })),
       recentOrders: summary.recentOrders.map((o) => ({
         status: o.status,
@@ -312,7 +392,7 @@ export class AiService {
   }
 
   async ask(auth: AuthContext, dto: AskAiDto): Promise<AiAskResponse> {
-    this.assertRateLimit(auth.userId);
+    await this.assertRateLimit(auth.userId);
     // Audit the question's existence/length only, never its content.
     await this.audit.recordFor(auth, auth.organizationId, 'ai.ask', 'ai', null, {
       questionLength: dto.question.length,

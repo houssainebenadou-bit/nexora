@@ -203,6 +203,30 @@ describe('treasury summary', () => {
     expect(summary.cashPositionEstimate).toBe(2340); // 3600 - 560 - 700
   });
 
+  it('salesRevenue/grossMargin/netProfit are net of promo discount', async () => {
+    const { service, prisma } = makeTreasury();
+    // Same order as makeTreasury (gross lines 1100, cogs 650) with a
+    // 110 HT discount: order.total would be 990.
+    prisma.salesOrder.findMany.mockResolvedValue([
+      {
+        createdAt: new Date('2026-12-05T09:00:00Z'),
+        total: '990.00',
+        discountTotal: '110.00',
+        items: [
+          { quantity: 2, costPrice: '300.00', lineTotal: '1000.00' },
+          { quantity: 1, costPrice: '50.00', lineTotal: '100.00' },
+        ],
+      },
+    ]);
+    const summary = await service.treasurySummary('org-1', { from: FROM, to: TO });
+    expect(summary.salesRevenue).toBe(990);
+    expect(summary.cogs).toBe(650);
+    expect(summary.grossMargin).toBe(340);
+    expect(summary.netProfit).toBe(-220); // 340 - 560 expenses
+    const dec5 = summary.byDay.find((d) => d.date === '2026-12-05');
+    expect(dec5).toMatchObject({ salesRevenue: 990, cogs: 650, grossMargin: 340 });
+  });
+
   it('byDay is zero-filled across the period with daily cash flow', async () => {
     const { service } = makeTreasury();
     const summary = await service.treasurySummary('org-1', { from: FROM, to: TO });

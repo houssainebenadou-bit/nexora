@@ -3,6 +3,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { moneyNumber, roundMoney } from './common';
 import { MarginReportDto } from './reports.dto';
 import { parsePeriodEnd } from './expenses.service';
+import { allocateProportionalCents } from './promos.service';
 
 interface MarginBucket {
   revenueCents: number;
@@ -34,7 +35,13 @@ const newBucket = (): MarginBucket => ({
 
 /**
  * Margin reporting from CONFIRMED orders. Revenue is the snapshotted
- * lineTotal; cost is quantity * the costPrice snapshot taken at sale
+ * lineTotal NET of the order discount: lineTotal is pre-discount, so
+ * discountTotal (HT magnitude; SalesOrder.total is already after
+ * discount) is allocated over lines proportionally to line gross —
+ * the same largest-remainder, item-id-sorted allocation invoices and
+ * return credits use, so a discounted sale and its later return net
+ * symmetrically in every bucket (totals/customer/day/category).
+ * Cost is quantity * the costPrice snapshot taken at sale
  * time, so later cost changes never rewrite history. Category grouping
  * uses the product's CURRENT category (documented behaviour: category
  * is not snapshotted on order items); uncategorized products fall in a
@@ -164,8 +171,39 @@ export class ReportsService {
         bucket.orders.add(order.id);
       }
 
-      for (const item of order.items) {
-        const revenueCents = Math.round(moneyNumber(item.lineTotal) * 100);
+      // Net-of-discount revenue per line (see class doc). Allocation
+      // parts sum exactly to the capped discount, so totals/customer/
+      // day revenue = Σ lineTotal − discountTotal (= order.total).
+      const grossCents = order.items.map((item) =>
+        Math.round(moneyNumber(item.lineTotal) * 100),
+      );
+      const discountCents = Math.min(
+        grossCents.reduce((sum, cents) => sum + cents, 0),
+        Math.max(
+          0,
+          Math.round(
+            moneyNumber(
+              (order as { discountTotal?: unknown }).discountTotal ?? 0,
+            ) * 100,
+          ),
+        ),
+      );
+      const sortedIndexes = order.items
+        .map((item, index) => ({ id: String(item.id ?? ''), index }))
+        .sort((a, b) => a.id.localeCompare(b.id));
+      const allocation = allocateProportionalCents(
+        sortedIndexes.map(({ index }) => grossCents[index]),
+        discountCents,
+      );
+      const discountByIndex = new Map(
+        sortedIndexes.map(({ index }, position) => [
+          index,
+          allocation[position],
+        ]),
+      );
+
+      order.items.forEach((item, index) => {
+        const revenueCents = grossCents[index] - (discountByIndex.get(index) ?? 0);
         const costCents =
           Math.round(moneyNumber(item.costPrice ?? 0) * 100) * item.quantity;
         const categoryId = item.product?.categoryId ?? null;
@@ -183,7 +221,7 @@ export class ReportsService {
           bucket.revenueCents += revenueCents;
           bucket.costCents += costCents;
         }
-      }
+      });
     }
 
     let returnsHtCents = 0;

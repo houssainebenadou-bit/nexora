@@ -15,6 +15,7 @@ export interface SessionUser {
   id: string;
   fullName: string;
   email: string;
+  emailVerified?: boolean;
 }
 
 export interface Organization {
@@ -77,7 +78,36 @@ export interface Customer {
   address: string | null;
   orderCount: number;
   totalSpent: number;
+  discountPercent: number;
   archivedAt: string | null;
+}
+
+export interface PromoCode {
+  id: string;
+  code: string;
+  type: "PERCENT" | "FIXED";
+  value: number;
+  minSubtotalHt: number | null;
+  maxUses: number | null;
+  usedCount: number;
+  validFrom: string | null;
+  validUntil: string | null;
+  active: boolean;
+  customerId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PromoCodeInput {
+  code: string;
+  type: "PERCENT" | "FIXED";
+  value: number;
+  minSubtotalHt: number | null;
+  maxUses: number | null;
+  validFrom: string | null;
+  validUntil: string | null;
+  customerId: string | null;
+  active: boolean;
 }
 
 export interface OrderItem {
@@ -97,6 +127,10 @@ export interface Order {
   customerName: string;
   status: "CONFIRMED" | "CANCELLED";
   total: number;
+  subtotal: number;
+  discountTotal: number;
+  discountLabel: string | null;
+  promoCodeId: string | null;
   warehouseId: string | null;
   warehouseName: string | null;
   items: OrderItem[];
@@ -264,6 +298,8 @@ export interface InvoiceLine {
   lineHt: number;
   lineTva: number;
   lineTtc: number;
+  grossLineHt: number;
+  discountHt: number;
 }
 
 export interface Invoice {
@@ -275,6 +311,8 @@ export interface Invoice {
   dueDate: string | null;
   paidAt: string | null;
   subtotalHt: number;
+  discountHt: number;
+  discountLabel: string | null;
   totalTva: number;
   totalTtc: number;
   customerName: string;
@@ -745,6 +783,30 @@ function normProduct(p: Raw): Product {
   };
 }
 
+function normPromo(pr: Raw): PromoCode {
+  return {
+    id: String(pr.id),
+    code: String(pr.code ?? ""),
+    type: pr.type === "FIXED" ? "FIXED" : "PERCENT",
+    value: num(pr.value as string | number),
+    minSubtotalHt:
+      pr.minSubtotalHt === null || pr.minSubtotalHt === undefined
+        ? null
+        : num(pr.minSubtotalHt as string | number),
+    maxUses:
+      pr.maxUses === null || pr.maxUses === undefined
+        ? null
+        : num(pr.maxUses as string | number),
+    usedCount: num(pr.usedCount as string | number),
+    validFrom: (pr.validFrom as string | null) ?? null,
+    validUntil: (pr.validUntil as string | null) ?? null,
+    active: Boolean(pr.active),
+    customerId: (pr.customerId as string | null) ?? null,
+    createdAt: String(pr.createdAt ?? ""),
+    updatedAt: String(pr.updatedAt ?? ""),
+  };
+}
+
 function normCustomer(c: Raw): Customer {
   return {
     id: String(c.id),
@@ -754,6 +816,7 @@ function normCustomer(c: Raw): Customer {
     address: (c.address as string | null) ?? null,
     orderCount: num(c.orderCount as string | number),
     totalSpent: num(c.totalSpent as string | number),
+    discountPercent: num(c.discountPercent as string | number),
     archivedAt: (c.archivedAt as string | null) ?? null,
   };
 }
@@ -766,6 +829,10 @@ function normOrder(o: Raw): Order {
     customerName: String(o.customerName ?? ""),
     status: o.status === "CANCELLED" ? "CANCELLED" : "CONFIRMED",
     total: num(o.total as string | number),
+    subtotal: num((o.subtotal ?? o.total) as string | number),
+    discountTotal: num(o.discountTotal as string | number),
+    discountLabel: (o.discountLabel as string | null) ?? null,
+    promoCodeId: (o.promoCodeId as string | null) ?? null,
     warehouseId: (o.warehouseId as string | null) ?? null,
     warehouseName: (o.warehouseName as string | null) ?? null,
     items: items.map((i) => ({
@@ -879,6 +946,8 @@ function normInvoice(inv: Raw): Invoice {
     dueDate: (inv.dueDate as string | null) ?? null,
     paidAt: (inv.paidAt as string | null) ?? null,
     subtotalHt: num(inv.subtotalHt as string | number),
+    discountHt: num(inv.discountHt as string | number),
+    discountLabel: (inv.discountLabel as string | null) ?? null,
     totalTva: num(inv.totalTva as string | number),
     totalTtc: num(inv.totalTtc as string | number),
     customerName: String(inv.customerName ?? snapshotName(customerSnapshot)),
@@ -893,6 +962,8 @@ function normInvoice(inv: Raw): Invoice {
       lineHt: num(l.lineHt as string | number),
       lineTva: num(l.lineTva as string | number),
       lineTtc: num(l.lineTtc as string | number),
+      grossLineHt: num((l.grossLineHt ?? l.lineHt) as string | number),
+      discountHt: num(l.discountHt as string | number),
     })),
   };
 }
@@ -1439,12 +1510,13 @@ export const api = {
     email?: string;
     phone?: string;
     address?: string;
+    discountPercent?: number;
   }): Promise<Customer> {
     return normCustomer(await request<Raw>("/customers", { method: "POST", body: input }));
   },
   async updateCustomer(
     id: string,
-    input: { name?: string; email?: string; phone?: string; address?: string },
+    input: { name?: string; email?: string; phone?: string; address?: string; discountPercent?: number },
   ): Promise<Customer> {
     return normCustomer(
       await request<Raw>(`/customers/${encodeURIComponent(id)}`, {
@@ -1479,6 +1551,7 @@ export const api = {
     items: { productId: string; quantity: number }[];
     idempotencyKey: string;
     warehouseId?: string;
+    promoCode?: string;
   }): Promise<Order> {
     return normOrder(await request<Raw>("/orders", { method: "POST", body: input }));
   },
@@ -1983,6 +2056,94 @@ export const api = {
     return normAiAnswer(
       await request<Raw>("/ai/ask", { method: "POST", body: { question, locale } }),
     );
+  },
+
+  /* promo codes */
+  async promos(): Promise<PromoCode[]> {
+    const rows = await request<Raw[]>("/promo-codes");
+    return (Array.isArray(rows) ? rows : []).map(normPromo);
+  },
+  async createPromo(input: PromoCodeInput): Promise<PromoCode> {
+    return normPromo(await request<Raw>("/promo-codes", { method: "POST", body: input }));
+  },
+  async updatePromo(id: string, input: Partial<PromoCodeInput>): Promise<PromoCode> {
+    return normPromo(
+      await request<Raw>(`/promo-codes/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: input,
+      }),
+    );
+  },
+  deletePromo(id: string): Promise<void> {
+    return request<void>(`/promo-codes/${encodeURIComponent(id)}`, { method: "DELETE" });
+  },
+
+  /* HR & payroll (money fields stay 2-decimal strings, API convention) */
+  employees(includeArchived?: boolean): Promise<Raw[]> {
+    return request<Raw[]>(`/hr/employees${includeArchived ? "?includeArchived=true" : ""}`);
+  },
+  createEmployee(input: Raw): Promise<Raw> {
+    return request<Raw>("/hr/employees", { method: "POST", body: input });
+  },
+  updateEmployee(id: string, input: Raw): Promise<Raw> {
+    return request<Raw>(`/hr/employees/${encodeURIComponent(id)}`, { method: "PATCH", body: input });
+  },
+  archiveEmployee(id: string): Promise<Raw> {
+    return request<Raw>(`/hr/employees/${encodeURIComponent(id)}`, { method: "DELETE" });
+  },
+  restoreEmployee(id: string): Promise<Raw> {
+    return request<Raw>(`/hr/employees/${encodeURIComponent(id)}/restore`, { method: "POST" });
+  },
+  attendance(year: number, month: number): Promise<Raw[]> {
+    return request<Raw[]>(`/hr/attendance?year=${year}&month=${month}`);
+  },
+  upsertAttendance(input: Raw): Promise<Raw> {
+    return request<Raw>("/hr/attendance", { method: "PUT", body: input });
+  },
+  leaveRequests(): Promise<Raw[]> {
+    return request<Raw[]>("/hr/leave-requests");
+  },
+  createLeaveRequest(input: Raw): Promise<Raw> {
+    return request<Raw>("/hr/leave-requests", { method: "POST", body: input });
+  },
+  approveLeaveRequest(id: string): Promise<Raw> {
+    return request<Raw>(`/hr/leave-requests/${encodeURIComponent(id)}/approve`, { method: "POST" });
+  },
+  rejectLeaveRequest(id: string): Promise<Raw> {
+    return request<Raw>(`/hr/leave-requests/${encodeURIComponent(id)}/reject`, { method: "POST" });
+  },
+  payrollRuns(): Promise<Raw[]> {
+    return request<Raw[]>("/hr/payroll-runs");
+  },
+  createPayrollRun(input: { periodYear: number; periodMonth: number }): Promise<Raw> {
+    return request<Raw>("/hr/payroll-runs", { method: "POST", body: input });
+  },
+  payrollRun(id: string): Promise<Raw> {
+    return request<Raw>(`/hr/payroll-runs/${encodeURIComponent(id)}`);
+  },
+  finalizePayrollRun(id: string): Promise<Raw> {
+    return request<Raw>(`/hr/payroll-runs/${encodeURIComponent(id)}/finalize`, { method: "POST" });
+  },
+  payslipPdf(id: string, locale: Locale): Promise<Blob> {
+    return requestBlob(`/hr/payslips/${encodeURIComponent(id)}/pdf?locale=${locale}`);
+  },
+  employeeDocuments(employeeId: string): Promise<Raw[]> {
+    return request<Raw[]>(`/hr/employees/${encodeURIComponent(employeeId)}/documents`);
+  },
+  uploadEmployeeDocument(
+    employeeId: string,
+    input: { name: string; mimeType: string; dataBase64: string },
+  ): Promise<Raw> {
+    return request<Raw>(`/hr/employees/${encodeURIComponent(employeeId)}/documents`, {
+      method: "POST",
+      body: input,
+    });
+  },
+  downloadEmployeeDocument(id: string): Promise<Blob> {
+    return requestBlob(`/hr/documents/${encodeURIComponent(id)}/download`);
+  },
+  deleteEmployeeDocument(id: string): Promise<unknown> {
+    return request<unknown>(`/hr/documents/${encodeURIComponent(id)}`, { method: "DELETE" });
   },
 };
 

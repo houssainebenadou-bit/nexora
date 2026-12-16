@@ -14,6 +14,7 @@ describe('ReportsService.margin', () => {
   function make() {
     const prisma = {
       salesOrder: { findMany: jest.fn() },
+      customerReturn: { findMany: jest.fn().mockResolvedValue([]) },
     };
     return { service: new ReportsService(prisma as never), prisma };
   }
@@ -116,6 +117,97 @@ describe('ReportsService.margin', () => {
     expect(prisma.salesOrder.findMany.mock.calls[0][0].where).toMatchObject({
       organizationId: ORG_ID,
       status: 'CONFIRMED',
+    });
+  });
+
+  it('nets promo discount out of revenue/margin in every bucket, symmetric with return credits', async () => {
+    const { service, prisma } = make();
+    // Gross HT 250 (200 + 50), discountTotal 25 (10%): order.total
+    // would be 225. Discount shares by line gross: 20 / 5.
+    prisma.salesOrder.findMany.mockResolvedValue([
+      {
+        id: 'o1',
+        customerId: 'cu1',
+        customerName: 'Sara',
+        createdAt: new Date('2026-12-10T10:00:00Z'),
+        total: '225.00',
+        discountTotal: '25.00',
+        items: [
+          {
+            id: 'i1',
+            productId: 'p1',
+            quantity: 2,
+            lineTotal: '200.00',
+            costPrice: '60.00',
+            product: { categoryId: 'c1', category: { id: 'c1', name: 'Électronique' } },
+          },
+          {
+            id: 'i2',
+            productId: 'p2',
+            quantity: 1,
+            lineTotal: '50.00',
+            costPrice: '50.00',
+            product: { categoryId: null, category: null },
+          },
+        ],
+      },
+    ]);
+    // Return of 1 of the 2 p1 units: credit HT is already discounted
+    // (half of the 180 net line = 90), cost recovered 60.
+    prisma.customerReturn.findMany.mockResolvedValue([
+      {
+        id: 'r1',
+        customerId: 'cu1',
+        customerName: 'Sara',
+        confirmedAt: new Date('2026-12-10T12:00:00Z'),
+        createdAt: new Date('2026-12-10T12:00:00Z'),
+        subtotalHt: '90.00',
+        totalTtc: '108.00',
+        items: [
+          {
+            productId: 'p1',
+            quantity: 1,
+            lineHt: '90.00',
+            costPrice: '60.00',
+            condition: 'RESELLABLE',
+            product: { categoryId: 'c1', category: { id: 'c1', name: 'Électronique' } },
+          },
+        ],
+      },
+    ]);
+    const report = await service.margin(ORG_ID, {
+      from: '2026-12-10T00:00:00Z',
+      to: '2026-12-10T23:59:59Z',
+    });
+    // Net revenue 225 - 90 = 135 (not gross 250 - 90); cost
+    // 170 - 60 = 110; margin 25.
+    expect(report.totals).toEqual({
+      revenue: 135,
+      cost: 110,
+      margin: 25,
+      marginPct: 18.52,
+      orders: 1,
+    });
+    expect(report.byCustomer[0]).toMatchObject({ revenue: 135, margin: 25 });
+    expect(report.byCategory).toEqual([
+      expect.objectContaining({
+        categoryId: 'c1',
+        revenue: 90, // 180 net of discount - 90 credit
+        cost: 60,
+        margin: 30,
+      }),
+      expect.objectContaining({
+        categoryId: null,
+        revenue: 45, // 50 - 5 discount share
+        cost: 50,
+        margin: -5,
+      }),
+    ]);
+    expect(report.byDay[0]).toEqual({
+      date: '2026-12-10',
+      revenue: 135,
+      cost: 110,
+      margin: 25,
     });
   });
 

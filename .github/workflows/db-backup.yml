@@ -1,0 +1,78 @@
+name: DB backup
+
+# Automatic PostgreSQL backup (v0.6.0 item 18).
+#
+# REQUIRES the repository secret DATABASE_URL_BACKUP: a DIRECT
+# (non-pooled) connection string for the production database, e.g.
+# the Neon direct URL. Without the secret this workflow SKIPS
+# gracefully (green run, explicit notice) — it backs up nothing.
+# It never uses the app's pooled DATABASE_URL.
+#
+# The dump is uploaded as a workflow artifact (retention 30 days).
+# Artifacts are a convenience copy, NOT a backup strategy: anyone
+# with repo access can download them, they expire, and they live in
+# the same account as the code. For real data, also set the optional
+# BACKUP_S3_URI variable + AWS credentials secrets (see
+# scripts/backup-db.sh) or use Neon branch/PITR backups.
+# The demo database holds fictional data; enabling this for the demo
+# is optional.
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly, Sunday 03:17 UTC (off-peak, off the hour).
+    - cron: "17 3 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: pg_dump
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check backup secret is configured
+        id: check
+        env:
+          DATABASE_URL_BACKUP: ${{ secrets.DATABASE_URL_BACKUP }}
+        run: |
+          if [ -z "$DATABASE_URL_BACKUP" ]; then
+            echo "::notice::DATABASE_URL_BACKUP secret is not set — skipping backup. Nothing was backed up. See docs/DEPLOY.md (Backups)."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # pg_dump must be >= the server major version (Neon runs PG 16/17).
+      - name: Install PostgreSQL 17 client
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          sudo sh -c 'echo "deb https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/postgresql.gpg
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17
+
+      - name: Dump database
+        if: steps.check.outputs.configured == 'true'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_BACKUP }}
+          BACKUP_S3_URI: ${{ vars.BACKUP_S3_URI }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ vars.AWS_DEFAULT_REGION }}
+        run: ./scripts/backup-db.sh ./backups
+
+      - name: Upload dump artifact
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexora-db-backup-${{ github.run_id }}
+          path: backups/*.dump
+          retention-days: 30
+          if-no-files-found: error

@@ -15,6 +15,11 @@ import {
 } from './common';
 import { CreateInvoiceDto, InvoiceStatus } from './invoices.dto';
 import { generateInvoicePdf } from './invoices.pdf';
+import {
+  allocateProportionalCents,
+  centsOf,
+  moneyOfCents,
+} from './promos.service';
 
 /** Serialise an invoice; money fields are 2-decimal strings. */
 export function invoiceView(invoice: Record<string, unknown>) {
@@ -27,7 +32,10 @@ export function invoiceView(invoice: Record<string, unknown>) {
     dueDate: invoice.dueDate,
     paidAt: invoice.paidAt ?? null,
     status: invoice.status,
+    // subtotalHt is AFTER discount; gross HT = subtotalHt + discountHt.
     subtotalHt: moneyString(invoice.subtotalHt),
+    discountHt: moneyString(invoice.discountHt ?? 0),
+    discountLabel: invoice.discountLabel ?? null,
     totalTva: moneyString(invoice.totalTva),
     totalTtc: moneyString(invoice.totalTtc),
     customerSnapshot: invoice.customerSnapshot,
@@ -41,8 +49,15 @@ export function invoiceView(invoice: Record<string, unknown>) {
 /**
  * Moroccan invoicing. Prices on sales orders are HT; TVA is applied
  * per line at the product's current taxRate:
- *   lineHt  = round2(quantity * unitPrice)
- *   lineTva = round2(lineHt * taxRate / 100)
+ *   grossLineHt = round2(quantity * unitPrice)
+ *   lineHt      = grossLineHt - allocated share of the order discount
+ *   lineTva     = round2(lineHt * taxRate / 100)   (TVA on discounted HT)
+ * The order discount (promo / customer pricing) is allocated over
+ * lines proportionally to gross HT, largest-remainder cents, lines
+ * sorted by order-item id so return credits allocate identically.
+ * subtotalHt is the discounted HT (= order.total); discountHt and
+ * discountLabel snapshot the order's discount. Each line JSON keeps
+ * grossLineHt + discountHt + discounted lineHt.
  * Totals are the sums of the rounded lines (integer cents throughout).
  * Numbering is FAC-YYYY-NNNN from a per-organization/year counter
  * incremented inside the same transaction. Customer, organization and
@@ -142,12 +157,44 @@ export class InvoicesService {
           products.map((p) => [p.id, p.taxRate ?? 20]),
         );
 
+        // Allocate the order discount over lines (see class doc).
+        const grossCentsByItem = new Map(
+          order.items.map((item) => [
+            item.id,
+            Math.round(moneyNumber(item.unitPrice) * 100) * item.quantity,
+          ]),
+        );
+        const grossSubtotalCents = [...grossCentsByItem.values()].reduce(
+          (sum, cents) => sum + cents,
+          0,
+        );
+        const discountCents = Math.min(
+          grossSubtotalCents,
+          Math.max(
+            0,
+            centsOf(
+              (order as { discountTotal?: unknown }).discountTotal ?? 0,
+            ),
+          ),
+        );
+        const sortedItems = [...order.items].sort((a, b) =>
+          String(a.id).localeCompare(String(b.id)),
+        );
+        const allocation = allocateProportionalCents(
+          sortedItems.map((item) => grossCentsByItem.get(item.id) ?? 0),
+          discountCents,
+        );
+        const discountByItem = new Map(
+          sortedItems.map((item, index) => [item.id, allocation[index]]),
+        );
+
         let subtotalCents = 0;
         let tvaCents = 0;
         const lines = order.items.map((item) => {
           const taxRate = taxRateByProduct.get(item.productId) ?? 20;
-          const unitCents = Math.round(moneyNumber(item.unitPrice) * 100);
-          const lineHtCents = unitCents * item.quantity;
+          const grossLineHtCents = grossCentsByItem.get(item.id) ?? 0;
+          const lineDiscountCents = discountByItem.get(item.id) ?? 0;
+          const lineHtCents = grossLineHtCents - lineDiscountCents;
           const lineTvaCents = Math.round((lineHtCents * taxRate) / 100);
           subtotalCents += lineHtCents;
           tvaCents += lineTvaCents;
@@ -158,9 +205,11 @@ export class InvoicesService {
             quantity: item.quantity,
             unitPrice: moneyString(item.unitPrice),
             taxRate,
-            lineHt: (lineHtCents / 100).toFixed(2),
-            lineTva: (lineTvaCents / 100).toFixed(2),
-            lineTtc: ((lineHtCents + lineTvaCents) / 100).toFixed(2),
+            grossLineHt: moneyOfCents(grossLineHtCents),
+            discountHt: moneyOfCents(lineDiscountCents),
+            lineHt: moneyOfCents(lineHtCents),
+            lineTva: moneyOfCents(lineTvaCents),
+            lineTtc: moneyOfCents(lineHtCents + lineTvaCents),
           };
         });
 
@@ -197,9 +246,15 @@ export class InvoicesService {
             issuedAt,
             dueDate,
             status: 'ISSUED',
-            subtotalHt: (subtotalCents / 100).toFixed(2),
-            totalTva: (tvaCents / 100).toFixed(2),
-            totalTtc: ((subtotalCents + tvaCents) / 100).toFixed(2),
+            subtotalHt: moneyOfCents(subtotalCents),
+            discountHt: moneyOfCents(discountCents),
+            discountLabel:
+              discountCents > 0
+                ? ((order as { discountLabel?: string | null })
+                    .discountLabel ?? null)
+                : null,
+            totalTva: moneyOfCents(tvaCents),
+            totalTtc: moneyOfCents(subtotalCents + tvaCents),
             customerSnapshot: {
               name: order.customer?.name ?? order.customerName,
               email: order.customer?.email ?? null,
@@ -280,6 +335,12 @@ export class InvoicesService {
         dueDate: invoice.dueDate,
         status: invoice.status,
         subtotalHt: moneyString(invoice.subtotalHt),
+        discountHt: moneyString(
+          (invoice as { discountHt?: unknown }).discountHt ?? 0,
+        ),
+        discountLabel:
+          (invoice as { discountLabel?: string | null }).discountLabel ??
+          null,
         totalTva: moneyString(invoice.totalTva),
         totalTtc: moneyString(invoice.totalTtc),
         customerSnapshot: (invoice.customerSnapshot ?? {}) as Record<

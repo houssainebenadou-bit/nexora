@@ -374,6 +374,103 @@ describe('tool computations (fake prisma)', () => {
     expect(JSON.stringify(result)).not.toContain('secret');
   });
 
+  // Discounted order shared by the three tests below: gross lines
+  // 1000 + 100, discountTotal 110 (10%) -> order.total 990, discount
+  // shares by line gross 100 / 10, cost 400 + 50.
+  const discountedOrder = {
+    id: 'o1',
+    discountTotal: '110.00',
+    items: [
+      { id: 'i1', productId: 'p1', productName: 'Laptop', sku: 'LAP-001', quantity: 1, lineTotal: '1000.00', costPrice: '400.00' },
+      { id: 'i2', productId: 'p2', productName: 'Mouse', sku: 'MOU-001', quantity: 1, lineTotal: '100.00', costPrice: '50.00' },
+    ],
+  };
+
+  it('sales_summary topProducts revenue is net of promo discount', async () => {
+    const prisma = {
+      salesOrder: {
+        aggregate: jest
+          .fn()
+          .mockResolvedValueOnce({ _count: { _all: 1 }, _sum: { total: '990.00' } })
+          .mockResolvedValueOnce({ _count: { _all: 0 }, _sum: { total: null } }),
+        findMany: jest.fn().mockResolvedValue([discountedOrder]),
+      },
+      salesOrderItem: {
+        groupBy: jest.fn().mockResolvedValue([
+          { productId: 'p1', productName: 'Laptop', sku: 'LAP-001', _sum: { quantity: 1, lineTotal: '1000.00' } },
+          { productId: 'p2', productName: 'Mouse', sku: 'MOU-001', _sum: { quantity: 1, lineTotal: '100.00' } },
+        ]),
+      },
+    };
+    const [result] = await runAiTools(
+      prisma as never, 'org-1', ['sales_summary'], 30, FR, NOW,
+    );
+    const data = result.data as {
+      revenue: number;
+      topProducts: { sku: string; revenue: number }[];
+    };
+    expect(data.revenue).toBe(990);
+    expect(data.topProducts).toEqual([
+      { name: 'Laptop', sku: 'LAP-001', quantitySold: 1, revenue: 900 },
+      { name: 'Mouse', sku: 'MOU-001', quantitySold: 1, revenue: 90 },
+    ]);
+    expect(prisma.salesOrder.findMany.mock.calls[0][0].where).toMatchObject({
+      organizationId: 'org-1',
+      status: 'CONFIRMED',
+      discountTotal: { gt: 0 },
+    });
+  });
+
+  it('margin_summary revenue/margin (total and per product) are net of promo discount', async () => {
+    const prisma = {
+      salesOrder: { findMany: jest.fn().mockResolvedValue([discountedOrder]) },
+    };
+    const [result] = await runAiTools(
+      prisma as never, 'org-1', ['margin_summary'], 30, FR, NOW,
+    );
+    const data = result.data as {
+      revenue: number;
+      cost: number;
+      margin: number;
+      marginPct: number;
+      topMarginProducts: { sku: string; revenue: number; margin: number }[];
+    };
+    expect(data).toMatchObject({
+      revenue: 990,
+      cost: 450,
+      margin: 540,
+      marginPct: 54.55,
+    });
+    expect(data.topMarginProducts).toEqual([
+      expect.objectContaining({ sku: 'LAP-001', revenue: 900, margin: 500 }),
+      expect.objectContaining({ sku: 'MOU-001', revenue: 90, margin: 40 }),
+    ]);
+  });
+
+  it('treasury_summary salesRevenue/grossMargin are net of promo discount', async () => {
+    const prisma = {
+      invoice: { findMany: jest.fn().mockResolvedValue([]) },
+      salesOrder: { findMany: jest.fn().mockResolvedValue([discountedOrder]) },
+      expense: { findMany: jest.fn().mockResolvedValue([]) },
+      purchaseReceipt: { findMany: jest.fn().mockResolvedValue([]) },
+      customerReturn: {
+        aggregate: jest.fn().mockResolvedValue({
+          _count: { _all: 0 },
+          _sum: { subtotalHt: null, totalTva: null, totalTtc: null },
+        }),
+      },
+    };
+    const [result] = await runAiTools(
+      prisma as never, 'org-1', ['treasury_summary'], 30, FR, NOW,
+    );
+    expect(result.data).toMatchObject({
+      salesRevenue: 990,
+      cogs: 450,
+      grossMargin: 540,
+      netProfit: 540,
+    });
+  });
+
   it('dormant_products finds stocked products with no sale in 90 days', async () => {
     const prisma = {
       product: {

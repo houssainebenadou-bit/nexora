@@ -9,7 +9,7 @@ and checklist for the day the owner decides to create the repository.
 | --- | --- |
 | Repository name | `nexora` |
 | Description (About) | NEXORA — multi-organization enterprise operations platform: multi-warehouse inventory, procurement, sales, Moroccan invoicing (TVA/PDF), margin reports, smart alerts, audit log, RBAC, FR/EN dark PWA, optional Gemini copilot. Next.js + NestJS + PostgreSQL + FastAPI. |
-| Website | *(leave empty until a real public demo exists — do not link localhost)* |
+| Website | https://nexora-demo-omega.vercel.app |
 | License | MIT (see `LICENSE`, already in the tree) |
 | Visibility | Owner's choice at creation time (see checklist) |
 
@@ -44,7 +44,7 @@ enterprise-software
       clean machine, log in with the demo account, and take real screenshots
       (dashboard, inventory, sales order, copilot). Add them to the README
       only after they exist — no placeholder or stock images.
-- [ ] **Secrets sweep.** Confirm no `.env`, API key, token or real password
+- [x] **Secrets sweep.** Confirm no `.env`, API key, token or real password
       is in the tree or in git history (`git log -p` / a scanner such as
       gitleaks). Only `.env.example` with placeholder values ships.
 - [ ] **Demo seed stays local-only.** The seeded demo login
@@ -52,7 +52,7 @@ enterprise-software
       as local-demo-only in the README. Before any real deployment:
       set `SEED_DEMO=false`, change `JWT_SECRET`, `POSTGRES_PASSWORD` and
       `AI_INTERNAL_TOKEN`, and set `COOKIE_SECURE=true` behind HTTPS.
-- [ ] **Choose visibility.** Public makes the MIT license and topics
+- [x] **Choose visibility.** Public (owner decision, 2026-12-16). Public makes the MIT license and topics
       meaningful; private is fine while the project is still being shown
       around. Decide before the first push — flipping later does not undo
       clones/forks.
@@ -61,7 +61,7 @@ enterprise-software
       Prisma engine downloads need network, which GitHub runners have.
 - [ ] **Branch protection (optional).** Require the CI checks on `main`
       once the repo is public and contributions are expected.
-- [ ] **Tag the release.** Create tag `v0.4.0` with the release notes below.
+- [ ] **Tag the release.** Create tag `v0.5.0` with the release notes below.
 
 ## Release notes draft — v0.4.0
 

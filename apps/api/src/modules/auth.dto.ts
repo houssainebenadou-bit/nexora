@@ -44,6 +44,36 @@ export class LoginDto {
   password!: string;
 }
 
+export class ForgotPasswordDto {
+  @trimLower()
+  @IsEmail()
+  @MaxLength(254)
+  email!: string;
+}
+
+export class ResetPasswordDto {
+  // Opaque token from the reset email link (base64url, 43 chars today;
+  // bounds are loose so the format can evolve).
+  @trim()
+  @IsString()
+  @MinLength(10)
+  @MaxLength(512)
+  token!: string;
+
+  @IsString()
+  @MinLength(8)
+  @MaxLength(128)
+  password!: string;
+}
+
+export class VerifyEmailDto {
+  @trim()
+  @IsString()
+  @MinLength(10)
+  @MaxLength(512)
+  token!: string;
+}
+
 export class SwitchOrganizationDto {
   @trim()
   @IsString()

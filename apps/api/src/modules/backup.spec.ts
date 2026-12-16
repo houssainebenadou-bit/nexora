@@ -52,7 +52,7 @@ function sampleBackup() {
     movements: [
       { id: 'm1', productId: 'p1', warehouseId: 'wh-1', quantity: 10, reason: 'Initial stock' },
     ],
-    customers: [{ id: 'cu1', name: 'Sara', email: 'sara@example.com' }],
+    customers: [{ id: 'cu1', name: 'Sara', email: 'sara@example.com', discountPercent: '5.00' }],
     orders: [
       {
         id: 'o1',
@@ -61,6 +61,9 @@ function sampleBackup() {
         warehouseId: 'wh-1',
         status: 'CONFIRMED',
         total: '1000.00',
+        discountTotal: '100.00',
+        discountLabel: 'BIENVENUE10 (-10%)',
+        promoCodeId: 'promo-1',
         idempotencyKey: 'key-1',
         items: [
           {
@@ -111,6 +114,8 @@ function sampleBackup() {
         paidAt: null,
         status: 'ISSUED',
         subtotalHt: '1000.00',
+        discountHt: '100.00',
+        discountLabel: 'BIENVENUE10 (-10%)',
         totalTva: '200.00',
         totalTtc: '1200.00',
         customerSnapshot: { name: 'Sara' },
@@ -164,6 +169,92 @@ function sampleBackup() {
         quantity: 4,
         unitCost: '700.00',
         total: '2800.00',
+      },
+    ],
+    promoCodes: [
+      {
+        id: 'promo-1',
+        code: 'BIENVENUE10',
+        type: 'PERCENT',
+        value: '10.00',
+        minSubtotalHt: null,
+        maxUses: null,
+        usedCount: 1,
+        validFrom: null,
+        validUntil: null,
+        active: true,
+        customerId: 'cu1',
+      },
+    ],
+    employees: [
+      {
+        id: 'emp-1',
+        firstName: 'Yassine',
+        lastName: 'El Amrani',
+        email: 'yassine.elamrani@example.com',
+        phone: null,
+        cin: null,
+        position: 'Comptable',
+        department: 'Finance',
+        contractType: 'CDI',
+        hireDate: '2024-03-01T00:00:00Z',
+        endDate: null,
+        baseSalary: '8500.00',
+        dependents: 2,
+        archivedAt: null,
+      },
+    ],
+    attendance: [
+      { id: 'att-1', employeeId: 'emp-1', date: '2026-12-01T00:00:00Z', status: 'PRESENT', note: null },
+    ],
+    leaveRequests: [
+      {
+        id: 'leave-1',
+        employeeId: 'emp-1',
+        type: 'ANNUAL',
+        startDate: '2026-12-24T00:00:00Z',
+        endDate: '2026-12-26T00:00:00Z',
+        status: 'APPROVED',
+        reason: null,
+      },
+    ],
+    payrollRuns: [
+      {
+        id: 'run-1',
+        periodYear: 2026,
+        periodMonth: 11,
+        status: 'FINALIZED',
+        totalGross: '8500.00',
+        totalNet: '7000.00',
+        totalWithheld: '1500.00',
+        finalizedAt: '2026-11-30T00:00:00Z',
+      },
+    ],
+    payslips: [
+      {
+        id: 'slip-1',
+        payrollRunId: 'run-1',
+        employeeId: 'emp-1',
+        employeeName: 'Yassine El Amrani',
+        position: 'Comptable',
+        baseSalary: '8500.00',
+        workedDays: 22,
+        absentDays: 0,
+        gross: '8500.00',
+        cnss: '400.00',
+        amo: '200.00',
+        ir: '900.00',
+        net: '7000.00',
+        breakdown: { cnss: '400.00' },
+      },
+    ],
+    employeeDocuments: [
+      {
+        id: 'doc-1',
+        employeeId: 'emp-1',
+        name: 'contrat.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 12345,
       },
     ],
     notifications: [
@@ -242,6 +333,48 @@ describe('BackupService.export', () => {
       lot: { findMany: empty },
       expense: { findMany: empty },
       purchaseReceipt: { findMany: empty },
+      promoCode: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'promo-1', code: 'BIENVENUE10', type: 'PERCENT', value: '10.00',
+            minSubtotalHt: null, maxUses: null, usedCount: 1,
+            validFrom: null, validUntil: null, active: true, customerId: null,
+            createdAt: new Date(), updatedAt: new Date(),
+          },
+        ]),
+      },
+      employee: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'emp-1', firstName: 'Yassine', lastName: 'El Amrani',
+            email: 'yassine.elamrani@example.com', phone: null, cin: null,
+            position: 'Comptable', department: 'Finance', contractType: 'CDI',
+            hireDate: new Date(), endDate: null, baseSalary: '8500.00',
+            dependents: 2, archivedAt: null,
+            createdAt: new Date(), updatedAt: new Date(),
+          },
+        ]),
+      },
+      attendance: { findMany: empty },
+      leaveRequest: { findMany: empty },
+      payrollRun: { findMany: empty },
+      payslip: { findMany: empty },
+      employeeDocument: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'doc-1', employeeId: 'emp-1', name: 'contrat.pdf',
+            mimeType: 'application/pdf', sizeBytes: 12345,
+            createdAt: new Date(),
+            // Must never be exported even if present on the row.
+            data: Buffer.from('blob-secret'),
+            uploadedById: 'owner-1',
+          },
+        ]),
+      },
+      // Operational auth state: must never even be queried.
+      authToken: { findMany: jest.fn().mockResolvedValue([{ tokenHash: 'auth-secret' }]) },
+      authRateLimit: { findMany: jest.fn().mockResolvedValue([]) },
+      aiRateLimit: { findMany: jest.fn().mockResolvedValue([]) },
       notification: { findMany: empty },
       auditEvent: {
         findMany: jest.fn().mockResolvedValue([
@@ -273,6 +406,9 @@ describe('BackupService.export', () => {
     expect(serialized).not.toContain('passwordHash');
     expect(serialized).not.toContain('secret-hash');
     expect(serialized).not.toContain('refreshToken');
+    // Operational rate-limit state is never exported.
+    expect(serialized).not.toContain('aiRateLimit');
+    expect(backup).not.toHaveProperty('aiRateLimits');
     expect(serialized).not.toContain('membership');
     expect(serialized).not.toContain('owner-1'); // actorId stripped
     expect(backup.products[0]).toMatchObject({
@@ -287,6 +423,38 @@ describe('BackupService.export', () => {
     expect(backup.expenses).toEqual([]);
     expect(backup.purchaseReceipts).toEqual([]);
     expect(backup.products[0]).toMatchObject({ trackLots: false });
+    // v0.6 collections exported; document is metadata only.
+    expect(backup.promoCodes[0]).toMatchObject({ code: 'BIENVENUE10', value: '10.00' });
+    expect(backup.employees[0]).toMatchObject({ baseSalary: '8500.00', dependents: 2 });
+    expect(backup.attendance).toEqual([]);
+    expect(backup.leaveRequests).toEqual([]);
+    expect(backup.payrollRuns).toEqual([]);
+    expect(backup.payslips).toEqual([]);
+    expect(backup.employeeDocuments[0]).toEqual({
+      id: 'doc-1',
+      employeeId: 'emp-1',
+      name: 'contrat.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 12345,
+      createdAt: expect.any(Date),
+    });
+    expect(serialized).not.toContain('blob-secret');
+    expect(serialized).not.toContain('uploadedById');
+    expect(serialized).not.toContain('auth-secret');
+    expect(backup).not.toHaveProperty('authTokens');
+    expect(backup).not.toHaveProperty('authRateLimits');
+  });
+
+  it('never queries auth/rate-limit tables on export', async () => {
+    const { service, prisma } = make();
+    await service.export(owner, true);
+    expect(prisma.authToken.findMany).not.toHaveBeenCalled();
+    expect(prisma.authRateLimit.findMany).not.toHaveBeenCalled();
+    expect(prisma.aiRateLimit.findMany).not.toHaveBeenCalled();
+    // Document blob is not even selected.
+    const select = prisma.employeeDocument.findMany.mock.calls[0][0].select;
+    expect(select).not.toHaveProperty('data');
+    expect(select).not.toHaveProperty('uploadedById');
   });
 
   it('omits auditEvents unless includeAudit is set', async () => {
@@ -331,6 +499,16 @@ describe('BackupService.import', () => {
       lot: delegate('lot'),
       expense: delegate('expense'),
       purchaseReceipt: delegate('purchaseReceipt'),
+      promoCode: delegate('promoCode'),
+      employee: delegate('employee'),
+      attendance: delegate('attendance'),
+      leaveRequest: delegate('leaveRequest'),
+      payrollRun: delegate('payrollRun'),
+      payslip: delegate('payslip'),
+      employeeDocument: delegate('employeeDocument'),
+      customerReturn: delegate('customerReturn'),
+      customerReturnItem: delegate('customerReturnItem'),
+      customerReturnCounter: delegate('customerReturnCounter'),
       notification: delegate('notification'),
       auditEvent: delegate('auditEvent'),
     };
@@ -368,6 +546,14 @@ describe('BackupService.import', () => {
       lots: 2,
       expenses: 1,
       purchaseReceipts: 1,
+      promoCodes: 1,
+      employees: 1,
+      attendance: 1,
+      leaveRequests: 1,
+      payrollRuns: 1,
+      payslips: 1,
+      employeeDocuments: 0,
+      employeeDocumentsSkipped: 1,
       notifications: 1,
     });
     // Importer becomes OWNER of the new organization.
@@ -414,6 +600,33 @@ describe('BackupService.import', () => {
     const orderItem = (created.salesOrderItem as Record<string, unknown>[])[0];
     const allocations = orderItem.lotAllocations as Record<string, unknown>[];
     expect(allocations[0].lotId).toBe(lots.find((l) => l.lotNumber === 'A')?.id);
+    // v0.6 rows remapped with consistent references.
+    const customer = (created.customer as Record<string, unknown>[])[0];
+    expect(customer.discountPercent).toBe('5.00');
+    const promo = (created.promoCode as Record<string, unknown>[])[0];
+    expect(promo.id).not.toBe('promo-1');
+    expect(promo.customerId).toBe(customer.id);
+    expect(order.promoCodeId).toBe(promo.id);
+    expect(order.discountTotal).toBe('100.00');
+    expect(order.discountLabel).toBe('BIENVENUE10 (-10%)');
+    expect(invoice.discountHt).toBe('100.00');
+    expect(invoice.discountLabel).toBe('BIENVENUE10 (-10%)');
+    const employee = (created.employee as Record<string, unknown>[])[0];
+    expect(employee.id).not.toBe('emp-1');
+    expect(employee.organizationId).toBe('org-imported');
+    expect((created.attendance as Record<string, unknown>[])[0].employeeId).toBe(employee.id);
+    const leave = (created.leaveRequest as Record<string, unknown>[])[0];
+    expect(leave.employeeId).toBe(employee.id);
+    expect(leave.decidedById).toBe('owner-1'); // importer, not exported id
+    const run = (created.payrollRun as Record<string, unknown>[])[0];
+    expect(run.createdById).toBe('owner-1');
+    const slip = (created.payslip as Record<string, unknown>[])[0];
+    expect(slip.payrollRunId).toBe(run.id);
+    expect(slip.employeeId).toBe(employee.id);
+    expect(slip.net).toBe('7000.00');
+    // Document metadata is NOT recreated as a row without its blob.
+    expect(tx.employeeDocument.createMany).not.toHaveBeenCalled();
+    expect(tx.employeeDocument.create).not.toHaveBeenCalled();
     // Exactly one default warehouse.
     const warehouses = created.warehouse as Record<string, unknown>[];
     expect(warehouses.filter((w) => w.isDefault)).toHaveLength(1);
@@ -493,6 +706,70 @@ describe('BackupService.import', () => {
         },
       ],
       [
+        'promo for unknown customer',
+        {
+          ...sampleBackup(),
+          promoCodes: [{ ...sampleBackup().promoCodes[0], customerId: 'ghost' }],
+        },
+      ],
+      [
+        'order promo reference unknown',
+        {
+          ...sampleBackup(),
+          orders: [{ ...sampleBackup().orders[0], promoCodeId: 'ghost' }],
+        },
+      ],
+      [
+        'attendance for unknown employee',
+        {
+          ...sampleBackup(),
+          attendance: [{ ...sampleBackup().attendance[0], employeeId: 'ghost' }],
+        },
+      ],
+      [
+        'payslip for unknown payroll run',
+        {
+          ...sampleBackup(),
+          payslips: [{ ...sampleBackup().payslips[0], payrollRunId: 'ghost' }],
+        },
+      ],
+      [
+        'payslip amounts do not reconcile',
+        {
+          ...sampleBackup(),
+          payslips: [{ ...sampleBackup().payslips[0], net: '1.00' }],
+        },
+      ],
+      [
+        'employee document carrying a blob',
+        {
+          ...sampleBackup(),
+          employeeDocuments: [
+            { ...sampleBackup().employeeDocuments[0], data: 'aGVsbG8=' },
+          ],
+        },
+      ],
+      [
+        'duplicate promo code',
+        {
+          ...sampleBackup(),
+          promoCodes: [
+            ...sampleBackup().promoCodes,
+            { ...sampleBackup().promoCodes[0], id: 'promo-2', code: 'bienvenue10' },
+          ],
+        },
+      ],
+      [
+        'duplicate payroll period',
+        {
+          ...sampleBackup(),
+          payrollRuns: [
+            ...sampleBackup().payrollRuns,
+            { ...sampleBackup().payrollRuns[0], id: 'run-2' },
+          ],
+        },
+      ],
+      [
         'duplicate sku',
         {
           ...sampleBackup(),
@@ -512,6 +789,41 @@ describe('BackupService.import', () => {
       expect(tx.organization.create).not.toHaveBeenCalled();
       void label;
     }
+  });
+
+  it('imports a pre-v0.6 backup without the new collections/fields', async () => {
+    const backup = sampleBackup() as Record<string, unknown>;
+    for (const name of [
+      'promoCodes', 'employees', 'attendance', 'leaveRequests',
+      'payrollRuns', 'payslips', 'employeeDocuments',
+    ]) {
+      delete backup[name];
+    }
+    const customers = backup.customers as Record<string, unknown>[];
+    delete customers[0].discountPercent;
+    const orders = backup.orders as Record<string, unknown>[];
+    delete orders[0].discountTotal;
+    delete orders[0].discountLabel;
+    delete orders[0].promoCodeId;
+    const invoices = backup.invoices as Record<string, unknown>[];
+    delete invoices[0].discountHt;
+    delete invoices[0].discountLabel;
+    const { service, created } = make();
+    const result = await service.import(owner, backup);
+    expect(result.counts).toMatchObject({
+      promoCodes: 0,
+      employees: 0,
+      payslips: 0,
+      employeeDocumentsSkipped: 0,
+    });
+    expect((created.customer as Record<string, unknown>[])[0].discountPercent).toBe('0.00');
+    const order = (created.salesOrder as Record<string, unknown>[])[0];
+    expect(order.discountTotal).toBe('0.00');
+    expect(order.discountLabel).toBeNull();
+    expect(order.promoCodeId).toBeNull();
+    const invoice = (created.invoice as Record<string, unknown>[])[0];
+    expect(invoice.discountHt).toBe('0.00');
+    expect(invoice.discountLabel).toBeNull();
   });
 
   it('caps total rows at 20000', () => {
@@ -547,7 +859,10 @@ describe('BackupService.import lot backfill', () => {
       'stockLevel', 'stockMovement', 'customer', 'supplier', 'salesOrder',
       'salesOrderItem', 'purchaseOrder', 'purchaseOrderItem', 'invoice',
       'invoiceCounter', 'deliveryNote', 'deliveryNoteCounter', 'lot',
-      'expense', 'purchaseReceipt', 'notification', 'auditEvent',
+      'expense', 'purchaseReceipt', 'promoCode', 'employee', 'attendance',
+      'leaveRequest', 'payrollRun', 'payslip', 'employeeDocument',
+      'customerReturn', 'customerReturnItem', 'customerReturnCounter',
+      'notification', 'auditEvent',
     ]) {
       tx[name] = delegate(name);
     }

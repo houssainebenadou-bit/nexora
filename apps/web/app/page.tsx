@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BarChart3,
   Boxes,
+  Briefcase,
+  CircleUserRound,
   CheckCircle2,
   Globe,
   Loader2,
@@ -34,6 +36,8 @@ import Reports from "./components/Reports";
 import Notifications from "./components/Notifications";
 import Pwa from "./components/Pwa";
 import Returns from "./components/Returns";
+import Hr from "./components/Hr";
+import Account from "./components/Account";
 import { OfflineIndicator, OfflineShell, useQueue } from "./components/Offline";
 import { Badge, type SectionId } from "./components/ui";
 import {
@@ -124,6 +128,34 @@ export default function Page() {
   useEffect(() => {
     void restoreSession();
   }, [restoreSession]);
+
+  // Email-verification link opened while already signed in: Auth only
+  // redeems ?verifyToken= when unauthenticated, so redeem it here.
+  useEffect(() => {
+    if (!session) return;
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get("verifyToken");
+    if (!token) return;
+    params.delete("verifyToken");
+    const qs = params.toString();
+    window.history.replaceState(null, "", window.location.pathname + (qs ? `?${qs}` : ""));
+    void fetch(`${(process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000/api").replace(/\/+$/, "")}/auth/verify-email`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    })
+      .then((res) => {
+        const dict = dictionaries[loadLocale()];
+        notify(res.ok ? dict.auth.verifyDone : dict.auth.verifyInvalid);
+        if (res.ok) {
+          setSession((prev) =>
+            prev ? { ...prev, user: { ...prev.user, emailVerified: true } } : prev,
+          );
+        }
+      })
+      .catch(() => notify(dictionaries[loadLocale()].auth.verifyInvalid));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.user.id]);
 
   const organizationId = session?.organization.id ?? null;
   const queue = useQueue(organizationId);
@@ -278,6 +310,10 @@ export default function Page() {
     { id: "treasury", label: d.nav.treasury, icon: Wallet },
     { id: "reports", label: d.nav.reports, icon: TrendingUp },
     { id: "ai", label: d.nav.ai, icon: Sparkles },
+    ...(session.role !== "VIEWER"
+      ? [{ id: "hr" as Section, label: d.nav.hr, icon: Briefcase }]
+      : []),
+    { id: "account", label: d.nav.account, icon: CircleUserRound },
     { id: "settings", label: d.nav.settings, icon: SettingsIcon },
   ];
 
@@ -292,6 +328,8 @@ export default function Page() {
     treasury: { title: d.treasury.title, subtitle: d.treasury.subtitle },
     reports: { title: d.reports.title, subtitle: d.reports.subtitle },
     ai: { title: d.ai.title, subtitle: d.ai.subtitle },
+    hr: { title: d.hr.title, subtitle: d.hr.subtitle },
+    account: { title: d.account.title, subtitle: d.account.subtitle },
     settings: { title: d.settings.title, subtitle: d.settings.subtitle },
   };
 
@@ -463,6 +501,18 @@ export default function Page() {
           {section === "treasury" ? <Treasury {...sectionProps} /> : null}
           {section === "reports" ? <Reports {...sectionProps} /> : null}
           {section === "ai" ? <AiCopilot {...sectionProps} /> : null}
+          {section === "hr" ? <Hr {...sectionProps} /> : null}
+          {section === "account" ? (
+            <Account
+              {...sectionProps}
+              session={session}
+              onAccountDeleted={() => {
+                setAccessToken(null);
+                setSession(null);
+                setSection("overview");
+              }}
+            />
+          ) : null}
           {section === "settings" ? (
             <Settings
               {...sectionProps}

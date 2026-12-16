@@ -1,11 +1,12 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   generateRefreshToken,
@@ -16,7 +17,14 @@ import {
   signAccessToken,
   verifyPassword,
 } from './auth.crypto';
-import { LoginDto, RegisterDto } from './auth.dto';
+import {
+  ForgotPasswordDto,
+  LoginDto,
+  RegisterDto,
+  ResetPasswordDto,
+  VerifyEmailDto,
+} from './auth.dto';
+import { MailerService } from './mailer';
 import { AuditService } from './audit.service';
 import { AuthContext, isUniqueConstraintError, Role, slugify } from './common';
 import { DEFAULT_WAREHOUSE_NAME } from './stock-helpers';
@@ -32,12 +40,13 @@ interface UserRow {
   fullName: string;
   email: string;
   lastOrganizationId?: string | null;
+  emailVerifiedAt?: Date | string | null;
 }
 
 export interface SessionResult {
   body: {
     accessToken: string;
-    user: { id: string; fullName: string; email: string };
+    user: { id: string; fullName: string; email: string; emailVerified: boolean };
     organization: { id: string; name: string; slug: string };
     role: Role;
     memberships: { organizationId: string; organizationName: string; role: Role }[];
@@ -47,11 +56,25 @@ export interface SessionResult {
 
 const GENERIC_LOGIN_ERROR = 'Invalid email or password.';
 
+export const PASSWORD_RESET_TTL_MS = 60 * 60_000; // 1 hour
+export const EMAIL_VERIFICATION_TTL_MS = 24 * 60 * 60_000; // 24 hours
+
+type AuthTokenPurpose = 'PASSWORD_RESET' | 'EMAIL_VERIFICATION';
+
+/** SHA-256 hex of a raw auth token; only the hash is ever stored. */
+export function hashAuthToken(rawToken: string): string {
+  return createHash('sha256').update(rawToken).digest('hex');
+}
+
+const GENERIC_FORGOT_MESSAGE =
+  'If an account exists for this email, a password reset link has been sent.';
+
 @Injectable()
 export class AuthService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService = new AuditService(prisma),
+    private readonly mailer: MailerService = new MailerService(),
   ) {}
 
   private membershipsOf(userId: string): Promise<MembershipWithOrg[]> {
@@ -88,7 +111,12 @@ export class AuthService {
         orgId: active.organizationId,
         role: active.role as Role,
       }),
-      user: { id: user.id, fullName: user.fullName, email: user.email },
+      user: {
+        id: user.id,
+        fullName: user.fullName,
+        email: user.email,
+        emailVerified: Boolean(user.emailVerifiedAt),
+      },
       organization: {
         id: active.organization.id,
         name: active.organization.name,
@@ -146,6 +174,9 @@ export class AuthService {
               fullName: dto.fullName,
               email,
               passwordHash,
+              // Unverified until the emailed link is redeemed; login
+              // is not blocked in the meantime.
+              emailVerifiedAt: null,
               lastOrganizationId: organization.id,
             },
           });
@@ -183,6 +214,10 @@ export class AuthService {
         entity: 'organization',
         entityId: organization.id,
       });
+      // Best-effort: a mail failure must never fail registration.
+      await this.sendVerificationEmail(user, organization.id).catch(
+        () => undefined,
+      );
       return this.issueSession(user, memberships, memberships[0]);
     } catch (error) {
       if (isUniqueConstraintError(error)) {
@@ -317,7 +352,12 @@ export class AuthService {
     }
     const memberships = await this.membershipsOf(user.id);
     return {
-      user: { id: user.id, fullName: user.fullName, email: user.email },
+      user: {
+        id: user.id,
+        fullName: user.fullName,
+        email: user.email,
+        emailVerified: Boolean(user.emailVerifiedAt),
+      },
       organization: {
         id: organization.id,
         name: organization.name,
@@ -330,6 +370,226 @@ export class AuthService {
         role: m.role as Role,
       })),
     };
+  }
+
+  /**
+   * Mint a single-use auth token: invalidate every still-unused token
+   * of the same purpose for this user, store only the SHA-256 of the
+   * new raw token, and return the raw token (it only ever travels by
+   * email).
+   */
+  private async issueAuthToken(
+    userId: string,
+    purpose: AuthTokenPurpose,
+    ttlMs: number,
+  ): Promise<string> {
+    const rawToken = randomBytes(32).toString('base64url');
+    const now = new Date();
+    await this.prisma.$transaction(async (tx) => {
+      await tx.authToken.updateMany({
+        where: { userId, purpose, usedAt: null },
+        data: { usedAt: now },
+      });
+      await tx.authToken.create({
+        data: {
+          userId,
+          purpose,
+          tokenHash: hashAuthToken(rawToken),
+          expiresAt: new Date(now.getTime() + ttlMs),
+        },
+      });
+    });
+    return rawToken;
+  }
+
+  /**
+   * Look up a presented token and check purpose/expiry/single-use.
+   * Every failure gets the same generic error so the response does
+   * not distinguish unknown, expired and already-used tokens.
+   */
+  private async findUsableToken(rawToken: string, purpose: AuthTokenPurpose) {
+    const stored = await this.prisma.authToken.findUnique({
+      where: { tokenHash: hashAuthToken(rawToken) },
+      include: { user: true },
+    });
+    const invalid = () =>
+      new BadRequestException(
+        purpose === 'PASSWORD_RESET'
+          ? 'This password reset link is invalid or has expired.'
+          : 'This email verification link is invalid or has expired.',
+      );
+    if (
+      !stored ||
+      stored.purpose !== purpose ||
+      stored.usedAt ||
+      stored.expiresAt.getTime() <= Date.now()
+    ) {
+      throw invalid();
+    }
+    return stored;
+  }
+
+  /** First organization of a user, for audit attribution (or null). */
+  private async auditOrgId(userId: string): Promise<string | null> {
+    const memberships = await this.membershipsOf(userId);
+    return memberships[0]?.organizationId ?? null;
+  }
+
+  private async auditAuthEvent(
+    user: { id: string; fullName: string },
+    organizationId: string | null,
+    action: string,
+  ): Promise<void> {
+    if (!organizationId) return;
+    await this.audit.record(this.prisma, {
+      orgId: organizationId,
+      actorId: user.id,
+      actorName: user.fullName,
+      action,
+      entity: 'user',
+      entityId: user.id,
+    });
+  }
+
+  /** Issue a verification token and email it. Returns mail delivery. */
+  private async sendVerificationEmail(
+    user: { id: string; fullName: string; email: string },
+    organizationId: string | null,
+  ): Promise<boolean> {
+    const rawToken = await this.issueAuthToken(
+      user.id,
+      'EMAIL_VERIFICATION',
+      EMAIL_VERIFICATION_TTL_MS,
+    );
+    const result = await this.mailer.sendEmailVerification(user.email, rawToken);
+    await this.auditAuthEvent(user, organizationId, 'auth.email_verification_sent');
+    return result.delivered;
+  }
+
+  /**
+   * Always resolves with the same generic message whether or not the
+   * email is registered (no account enumeration). The mail send is
+   * not awaited so SMTP latency does not leak account existence
+   * either; the token row is created before responding.
+   */
+  async forgotPassword(dto: ForgotPasswordDto): Promise<{ message: string }> {
+    const email = dto.email.trim().toLowerCase();
+    const user = await this.prisma.user.findUnique({ where: { email } });
+    if (user) {
+      const rawToken = await this.issueAuthToken(
+        user.id,
+        'PASSWORD_RESET',
+        PASSWORD_RESET_TTL_MS,
+      );
+      void this.mailer
+        .sendPasswordReset(user.email, rawToken)
+        .catch(() => undefined);
+      await this.auditAuthEvent(
+        user,
+        await this.auditOrgId(user.id),
+        'auth.password_reset_requested',
+      );
+    }
+    return { message: GENERIC_FORGOT_MESSAGE };
+  }
+
+  /**
+   * Redeem a reset token: claim it atomically (single-use even under
+   * concurrency), set the new password, revoke ALL refresh tokens so
+   * every existing session dies, and mark the email verified (the
+   * reset link proves control of the mailbox).
+   */
+  async resetPassword(dto: ResetPasswordDto): Promise<{ message: string }> {
+    const stored = await this.findUsableToken(dto.token, 'PASSWORD_RESET');
+    const passwordHash = await hashPassword(dto.password);
+    const now = new Date();
+    await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.authToken.updateMany({
+        where: { id: stored.id, usedAt: null },
+        data: { usedAt: now },
+      });
+      if (claimed.count === 0) {
+        throw new BadRequestException(
+          'This password reset link is invalid or has expired.',
+        );
+      }
+      // Any other outstanding reset links die with this one.
+      await tx.authToken.updateMany({
+        where: {
+          userId: stored.userId,
+          purpose: 'PASSWORD_RESET',
+          usedAt: null,
+        },
+        data: { usedAt: now },
+      });
+      await tx.user.update({
+        where: { id: stored.userId },
+        data: {
+          passwordHash,
+          ...(stored.user.emailVerifiedAt
+            ? {}
+            : { emailVerifiedAt: now }),
+        },
+      });
+      await tx.refreshToken.updateMany({
+        where: { userId: stored.userId, revokedAt: null },
+        data: { revokedAt: now },
+      });
+    });
+    await this.auditAuthEvent(
+      stored.user,
+      await this.auditOrgId(stored.userId),
+      'auth.password_reset',
+    );
+    return { message: 'Password updated. Please sign in again.' };
+  }
+
+  /** Redeem a verification token and stamp emailVerifiedAt. */
+  async verifyEmail(
+    dto: VerifyEmailDto,
+  ): Promise<{ emailVerified: true; message: string }> {
+    const stored = await this.findUsableToken(dto.token, 'EMAIL_VERIFICATION');
+    const now = new Date();
+    await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.authToken.updateMany({
+        where: { id: stored.id, usedAt: null },
+        data: { usedAt: now },
+      });
+      if (claimed.count === 0) {
+        throw new BadRequestException(
+          'This email verification link is invalid or has expired.',
+        );
+      }
+      if (!stored.user.emailVerifiedAt) {
+        await tx.user.update({
+          where: { id: stored.userId },
+          data: { emailVerifiedAt: now },
+        });
+      }
+    });
+    await this.auditAuthEvent(
+      stored.user,
+      await this.auditOrgId(stored.userId),
+      'auth.email_verified',
+    );
+    return { emailVerified: true, message: 'Email address verified.' };
+  }
+
+  /**
+   * Authenticated resend. `sent` is honest about mail delivery
+   * (false when SMTP is unconfigured/failing); already-verified
+   * accounts get sent=false with emailVerified=true.
+   */
+  async resendVerification(
+    auth: AuthContext,
+  ): Promise<{ emailVerified: boolean; sent: boolean }> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: auth.userId },
+    });
+    if (!user) throw new UnauthorizedException('Authentication required.');
+    if (user.emailVerifiedAt) return { emailVerified: true, sent: false };
+    const sent = await this.sendVerificationEmail(user, auth.organizationId);
+    return { emailVerified: false, sent };
   }
 
   async switchOrganization(

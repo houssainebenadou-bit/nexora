@@ -66,8 +66,10 @@ export function parsePeriodEnd(value: string): Date {
  *                        (cash actually received, TVA included)
  *   unpaidReceivables    Σ totalTtc of ISSUED invoices issued up to
  *                        `to` (a balance at period end, not a flow)
- *   salesRevenue         Σ lineTotal of CONFIRMED orders created in
- *                        the period (HT, margin-report basis)
+ *   salesRevenue         Σ (lineTotal − discountTotal) of CONFIRMED
+ *                        orders created in the period (HT, net of
+ *                        promo/customer discount, margin-report
+ *                        basis; lineTotal alone is pre-discount)
  *   cogs                 Σ quantity × costPrice snapshot of those
  *                        orders
  *   grossMargin          salesRevenue − cogs
@@ -386,14 +388,26 @@ export class ExpensesService {
     let cogsCents = 0;
     for (const order of orders) {
       const bucket = dayOf(order.createdAt);
+      let orderGrossCents = 0;
       for (const item of order.items) {
-        const revenue = cents(item.lineTotal);
+        orderGrossCents += cents(item.lineTotal);
         const cost = cents(item.costPrice ?? 0) * item.quantity;
-        salesCents += revenue;
         cogsCents += cost;
-        bucket.salesCents += revenue;
         bucket.cogsCents += cost;
       }
+      // Net of the order HT discount (capped at line gross, as
+      // invoicing/returns cap it); return credits below are already
+      // discounted, so they net symmetrically against this.
+      const discountCents = Math.min(
+        orderGrossCents,
+        Math.max(
+          0,
+          cents((order as { discountTotal?: unknown }).discountTotal ?? 0),
+        ),
+      );
+      const revenue = orderGrossCents - discountCents;
+      salesCents += revenue;
+      bucket.salesCents += revenue;
     }
 
     const byCategoryCents = new Map<ExpenseCategory, number>(

@@ -26,6 +26,7 @@ import { AiService } from './ai.service';
 import { AuthController } from './auth.controller';
 import { AuthGuard } from './auth.guard';
 import { AuthService } from './auth.service';
+import { AuthRateLimiter } from './auth-rate-limit';
 import { CategoriesController } from './categories.controller';
 import { CategoriesService } from './categories.service';
 import { CustomersController } from './customers.controller';
@@ -50,6 +51,13 @@ import { OrdersController } from './orders.controller';
 import { OrdersService } from './orders.service';
 import { ProductsController } from './products.controller';
 import { ProductsService } from './products.service';
+import { MailerService } from './mailer';
+import { AccountController } from './account.controller';
+import { AccountService } from './account.service';
+import { HrController } from './hr.controller';
+import { HrService } from './hr.service';
+import { PromosController } from './promos.controller';
+import { PromosService } from './promos.service';
 
 @Module({
   controllers: [
@@ -78,10 +86,14 @@ import { ProductsService } from './products.service';
     ExpensesController,
     TreasuryController,
     CustomerReturnsController,
+    AccountController,
+    HrController,
+    PromosController,
   ],
   providers: [
     PrismaService,
     AuthService,
+    AuthRateLimiter,
     ProductsService,
     CategoriesService,
     CustomersService,
@@ -102,6 +114,10 @@ import { ProductsService } from './products.service';
     DeliveryNotesService,
     ExpensesService,
     CustomerReturnsService,
+    MailerService,
+    AccountService,
+    HrService,
+    PromosService,
     // Authenticated + permission-checked by default; only @Public()
     // routes (health, register/login/refresh/logout) skip the guard.
     { provide: APP_GUARD, useClass: AuthGuard },

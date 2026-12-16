@@ -3,6 +3,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  HttpException,
   HttpCode,
   Post,
   Req,
@@ -11,7 +12,15 @@ import {
 import type { Request, Response } from 'express';
 import { isOriginAllowed } from './cors';
 import { AuthService, SessionResult } from './auth.service';
-import { LoginDto, RegisterDto, SwitchOrganizationDto } from './auth.dto';
+import { AuthRateLimiter, clientIp } from './auth-rate-limit';
+import {
+  ForgotPasswordDto,
+  LoginDto,
+  RegisterDto,
+  ResetPasswordDto,
+  SwitchOrganizationDto,
+  VerifyEmailDto,
+} from './auth.dto';
 import { AuthContext, CurrentAuth, Public, RequirePermission } from './common';
 import { REFRESH_TOKEN_TTL_MS } from './auth.crypto';
 
@@ -57,8 +66,27 @@ function setRefreshCookie(res: Response, token: string) {
   );
 }
 
-function clearRefreshCookie(res: Response) {
+/** Exported for account deletion (same cookie attributes/path). */
+export function clearRefreshCookie(res: Response) {
   res.setHeader('Set-Cookie', `${REFRESH_COOKIE}=; ${cookieAttributes(0)}`);
+}
+
+/** Run a rate-limit check, mirroring Retry-After into the header. */
+async function assertRateLimit(
+  res: Response,
+  check: () => Promise<void>,
+): Promise<void> {
+  try {
+    await check();
+  } catch (error) {
+    if (error instanceof HttpException) {
+      const body = error.getResponse() as { retryAfterSeconds?: number };
+      if (body?.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(body.retryAfterSeconds));
+      }
+    }
+    throw error;
+  }
 }
 
 /**
@@ -75,14 +103,21 @@ function assertOriginAllowed(req: Request) {
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly auth: AuthService) {}
+  constructor(
+    private readonly auth: AuthService,
+    private readonly rateLimiter: AuthRateLimiter,
+  ) {}
 
   @Public()
   @Post('register')
   async register(
     @Body() dto: RegisterDto,
+    @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ) {
+    await assertRateLimit(res, () =>
+      this.rateLimiter.assertRegisterAllowed(clientIp(req), dto.email),
+    );
     const session: SessionResult = await this.auth.register(dto);
     setRefreshCookie(res, session.refreshToken);
     return session.body;
@@ -93,9 +128,13 @@ export class AuthController {
   @Post('login')
   async login(
     @Body() dto: LoginDto,
+    @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ) {
+    const ip = clientIp(req);
+    await assertRateLimit(res, () => this.rateLimiter.assertLoginAllowed(ip, dto.email));
     const session = await this.auth.login(dto);
+    await this.rateLimiter.clearLogin(ip, dto.email);
     setRefreshCookie(res, session.refreshToken);
     return session.body;
   }
@@ -129,6 +168,69 @@ export class AuthController {
   @Get('me')
   me(@CurrentAuth() auth: AuthContext) {
     return this.auth.me(auth);
+  }
+
+  /**
+   * Always 200 with the same generic body, registered email or not
+   * (no account enumeration); rate-limited per IP and per email.
+   */
+  @Public()
+  @HttpCode(200)
+  @Post('forgot-password')
+  async forgotPassword(
+    @Body() dto: ForgotPasswordDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    await assertRateLimit(res, () =>
+      this.rateLimiter.assertForgotPasswordAllowed(clientIp(req), dto.email),
+    );
+    return this.auth.forgotPassword(dto);
+  }
+
+  @Public()
+  @HttpCode(200)
+  @Post('reset-password')
+  async resetPassword(
+    @Body() dto: ResetPasswordDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    await assertRateLimit(res, () =>
+      this.rateLimiter.assertTokenRedemptionAllowed(clientIp(req), 'reset'),
+    );
+    const result = await this.auth.resetPassword(dto);
+    // All refresh tokens were revoked server-side; drop the cookie too.
+    clearRefreshCookie(res);
+    return result;
+  }
+
+  @Public()
+  @HttpCode(200)
+  @Post('verify-email')
+  async verifyEmail(
+    @Body() dto: VerifyEmailDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    await assertRateLimit(res, () =>
+      this.rateLimiter.assertTokenRedemptionAllowed(clientIp(req), 'verify'),
+    );
+    return this.auth.verifyEmail(dto);
+  }
+
+  @RequirePermission('read')
+  @HttpCode(200)
+  @Post('resend-verification')
+  async resendVerification(
+    @CurrentAuth() auth: AuthContext,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    await assertRateLimit(res, () =>
+      this.rateLimiter.assertResendVerificationAllowed(clientIp(req), auth.userId),
+    );
+    return this.auth.resendVerification(auth);
   }
 
   @RequirePermission('read')

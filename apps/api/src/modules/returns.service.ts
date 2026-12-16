@@ -19,6 +19,7 @@ import {
   ReturnCondition,
 } from './returns.dto';
 import { generateCustomerReturnPdf } from './returns.pdf';
+import { allocateProportionalCents } from './promos.service';
 import {
   decrementLevel,
   ensureDefaultWarehouse,
@@ -258,8 +259,18 @@ export function apportionReturnLots(input: {
  * no longer available.
  *
  * Money: positive credit magnitudes, integer cents per line like
- * invoices (lineHt = qty x unitPrice, lineTva = round(lineHt x
- * taxRate%)). An issued invoice is never mutated: the return links
+ * invoices (lineTva = round(lineHt x taxRate%)). The credited HT is
+ * what the customer actually paid: the order discount (promo /
+ * customer pricing) is allocated over order lines exactly as
+ * invoicing does (proportional, largest remainder, items sorted by
+ * id), and each return credits the discounted line HT pro-rata to
+ * quantity with cumulative rounding — credit for the first q units
+ * is round(discountedLineHt * q / soldQty), so partial returns sum
+ * exactly to the discounted line total (and to the invoice line)
+ * when everything comes back. Crediting qty x unitPrice on a
+ * discounted order would overstate the avoir by the discount share.
+ * unitPrice stays the pre-discount snapshot for display.
+ * An issued invoice is never mutated: the return links
  * to the order's active invoice and the remaining balance is
  * derived (see InvoiceCreditView). Reports/treasury book the credit
  * in the period of confirmedAt.
@@ -578,16 +589,75 @@ export class CustomerReturnsService {
         });
         const number = `RET-${year}-${String(counter.lastNumber).padStart(4, '0')}`;
 
+        // Discounted HT per order line + this return's credit HT per
+        // line (see class doc). With no discount this reduces to
+        // qty x unitPrice exactly.
+        const sortedOrderItems = [...order.items].sort((a, b) =>
+          String(a.id).localeCompare(String(b.id)),
+        );
+        const grossByItem = new Map(
+          sortedOrderItems.map((item) => [
+            item.id,
+            centsOf(item.unitPrice) * item.quantity,
+          ]),
+        );
+        const orderDiscountCents = Math.min(
+          [...grossByItem.values()].reduce((sum, cents) => sum + cents, 0),
+          Math.max(
+            0,
+            centsOf(
+              (order as { discountTotal?: unknown }).discountTotal ?? 0,
+            ),
+          ),
+        );
+        const discountAllocation = allocateProportionalCents(
+          sortedOrderItems.map((item) => grossByItem.get(item.id) ?? 0),
+          orderDiscountCents,
+        );
+        const discountedLineHtByItem = new Map(
+          sortedOrderItems.map((item, index) => [
+            item.id,
+            (grossByItem.get(item.id) ?? 0) - discountAllocation[index],
+          ]),
+        );
+        const creditHtByLineIndex = new Map<number, number>();
+        const lineIndexesByItem = new Map<string, number[]>();
+        lines.forEach((line, index) => {
+          const indexes = lineIndexesByItem.get(line.item.id) ?? [];
+          indexes.push(index);
+          lineIndexesByItem.set(line.item.id, indexes);
+        });
+        for (const [orderItemId, indexes] of lineIndexesByItem) {
+          const item = order.items.find((i) => i.id === orderItemId)!;
+          const discountedLineHt =
+            discountedLineHtByItem.get(orderItemId) ?? 0;
+          const already = returnedByItem.get(orderItemId) ?? 0;
+          const requested = requestedByItem.get(orderItemId) ?? 0;
+          const cumulativeCredit = (qty: number) =>
+            item.quantity > 0
+              ? Math.round((discountedLineHt * qty) / item.quantity)
+              : 0;
+          const totalCreditCents =
+            cumulativeCredit(already + requested) - cumulativeCredit(already);
+          // Split across condition lines of the same item by quantity.
+          const split = allocateProportionalCents(
+            indexes.map((index) => lines[index].quantity),
+            totalCreditCents,
+          );
+          indexes.forEach((index, i) =>
+            creditHtByLineIndex.set(index, split[i]),
+          );
+        }
+
         let subtotalCents = 0;
         let tvaCents = 0;
-        const itemRows = lines.map((line) => {
+        const itemRows = lines.map((line, lineIndex) => {
           const product = productById.get(line.item.productId);
           const taxRate =
             taxRateByProduct.get(line.item.productId) ??
             product?.taxRate ??
             20;
-          const unitCents = centsOf(line.item.unitPrice);
-          const lineHtCents = unitCents * line.quantity;
+          const lineHtCents = creditHtByLineIndex.get(lineIndex) ?? 0;
           const lineTvaCents = Math.round((lineHtCents * taxRate) / 100);
           subtotalCents += lineHtCents;
           tvaCents += lineTvaCents;

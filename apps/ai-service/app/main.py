@@ -4,7 +4,10 @@ The NestJS API builds a tenant-scoped summary of the caller's organization
 and relays the question here. This service never touches the database, never
 executes SQL or code, and never invents an answer: without a Gemini key it
 reports ``not_configured``; on any provider failure it reports
-``unavailable``. The API key and raw provider errors never leave this process.
+``unavailable``. With a key set but no usable ``AI_INTERNAL_TOKEN``
+(>= 16 chars) it fails closed: health reports ``misconfigured`` and
+copilot requests get 503, so Gemini quota is never spent for
+unauthenticated callers. The API key and raw provider errors never leave this process.
 """
 
 import json
@@ -17,7 +20,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 
-app = FastAPI(title="NEXORA AI Service", version="0.5.0")
+app = FastAPI(title="NEXORA AI Service", version="0.6.0")
 
 # The browser no longer calls this service directly (the API relays), but CORS
 # stays restricted to configured origins as defence in depth.
@@ -38,6 +41,11 @@ DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_FALLBACK_MODELS = "gemini-2.5-flash-lite,gemini-2.5-flash"
 REQUEST_TIMEOUT_SECONDS = 15.0
 MAX_SUMMARY_BYTES = 64 * 1024
+# Minimum length for AI_INTERNAL_TOKEN to count as configured. When a
+# Gemini key is set, a missing/short token is a misconfiguration and
+# copilot requests are refused (fail closed): this service must never
+# spend Gemini quota for unauthenticated callers.
+MIN_INTERNAL_TOKEN_LENGTH = 16
 
 # HTTP statuses worth retrying on the next model: the model does not exist for
 # this key/region (404) or is temporarily overloaded (503). A 429 is NOT
@@ -52,6 +60,11 @@ NOT_CONFIGURED_MESSAGE = (
 )
 UNAVAILABLE_MESSAGE = (
     "AI Copilot is temporarily unavailable. Please try again later."
+)
+MISCONFIGURED_MESSAGE = (
+    "AI service misconfigured: AI_INTERNAL_TOKEN must be set to a "
+    "random secret of at least 16 characters when GEMINI_API_KEY is "
+    "configured. Refusing to serve Gemini requests without it."
 )
 
 
@@ -86,6 +99,19 @@ class CopilotRequest(BaseModel):
 
 def _api_key() -> str:
     return os.getenv("GEMINI_API_KEY", "").strip()
+
+
+def _internal_token() -> str:
+    return os.getenv("AI_INTERNAL_TOKEN", "").strip()
+
+
+def _token_configured() -> bool:
+    return len(_internal_token()) >= MIN_INTERNAL_TOKEN_LENGTH
+
+
+def _misconfigured() -> bool:
+    """Gemini key present but no usable internal token: fail closed."""
+    return bool(_api_key()) and not _token_configured()
 
 
 def _models() -> list[str]:
@@ -199,11 +225,13 @@ async def call_gemini(
 
 @app.get("/health")
 def health():
-    return {
-        "status": "ok",
-        "service": "nexora-ai",
-        "mode": "gemini" if _api_key() else "not_configured",
-    }
+    if _misconfigured():
+        mode = "misconfigured"
+    elif _api_key():
+        mode = "gemini"
+    else:
+        mode = "not_configured"
+    return {"status": "ok", "service": "nexora-ai", "mode": mode}
 
 
 @app.post("/copilot/answer")
@@ -211,7 +239,12 @@ async def copilot_answer(
     payload: CopilotRequest,
     x_internal_token: Optional[str] = Header(default=None),
 ):
-    expected_token = os.getenv("AI_INTERNAL_TOKEN", "")
+    # Fail closed: with a Gemini key configured, a missing/short
+    # internal token refuses every copilot request (503) instead of
+    # serving Gemini to anyone who can reach this port.
+    if _misconfigured():
+        raise HTTPException(status_code=503, detail=MISCONFIGURED_MESSAGE)
+    expected_token = _internal_token()
     if expected_token and not secrets.compare_digest(
         x_internal_token or "", expected_token
     ):

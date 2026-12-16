@@ -6,6 +6,7 @@ import type { Request, Response } from 'express';
 import { AppModule } from '../src/modules/app.module';
 import { getJwtSecret } from '../src/modules/auth.crypto';
 import { corsOrigins } from '../src/modules/cors';
+import { installObservability } from '../src/modules/observability';
 
 /**
  * Vercel serverless entry point for the NEXORA API.
@@ -35,6 +36,7 @@ async function createServer(): Promise<ExpressHandler> {
     bodyParser: false,
   });
   app.setGlobalPrefix('api');
+  installObservability(app);
   // Explicit origin allow-list (CORS_ORIGIN, comma-separated) +
   // credentials, so the browser may send/receive the refresh cookie
   // cross-site. Never reflect arbitrary origins here.

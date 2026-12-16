@@ -2,10 +2,13 @@ import {
   IsDefined,
   IsEmail,
   IsIn,
+  IsNumber,
   IsOptional,
   IsString,
   Matches,
+  Max,
   MaxLength,
+  Min,
   MinLength,
   ValidateIf,
 } from 'class-validator';
@@ -48,6 +51,17 @@ export class CreateCustomerDto {
   @IsString()
   @MaxLength(CUSTOMER_NOTES_MAX_LENGTH)
   notes?: string;
+
+  /**
+   * Standing customer pricing: percent HT discount on orders without
+   * a promo code (0-90). Setting a non-zero value is ADMIN+ (enforced
+   * in the service; customer creation itself is MEMBER+).
+   */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(90)
+  discountPercent?: number;
 }
 
 export class UpdateCustomerDto {
@@ -84,6 +98,14 @@ export class UpdateCustomerDto {
   @IsString()
   @MaxLength(CUSTOMER_NOTES_MAX_LENGTH)
   notes?: string | null;
+
+  /** Standing discount percent (0-90); absent = unchanged. ADMIN+
+   *  via the customers:update permission on the endpoint. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(90)
+  discountPercent?: number;
 }
 
 /** PATCH /customers/:id/notes — notes is required; null/empty clears. */

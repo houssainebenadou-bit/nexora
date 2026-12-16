@@ -174,6 +174,7 @@ export class DashboardService {
               },
               select: {
                 id: true,
+                discountTotal: true,
                 items: {
                   select: { quantity: true, lineTotal: true, costPrice: true },
                 },
@@ -210,11 +211,28 @@ export class DashboardService {
     let marginRevenueCents = 0;
     let marginCostCents = 0;
     for (const order of marginOrders) {
+      // lineTotal is pre-discount; subtract the order's HT discount
+      // (capped at the line gross, as invoicing/returns cap it) so
+      // margin30d revenue matches order.total. totals.revenue above
+      // already sums order.total — no discount adjustment there.
+      let orderGrossCents = 0;
       for (const item of order.items) {
-        marginRevenueCents += Math.round(moneyNumber(item.lineTotal) * 100);
+        orderGrossCents += Math.round(moneyNumber(item.lineTotal) * 100);
         marginCostCents +=
           Math.round(moneyNumber(item.costPrice ?? 0) * 100) * item.quantity;
       }
+      const discountCents = Math.min(
+        orderGrossCents,
+        Math.max(
+          0,
+          Math.round(
+            moneyNumber(
+              (order as { discountTotal?: unknown }).discountTotal ?? 0,
+            ) * 100,
+          ),
+        ),
+      );
+      marginRevenueCents += orderGrossCents - discountCents;
     }
     for (const ret of returns30d as Array<{
       subtotalHt: unknown;

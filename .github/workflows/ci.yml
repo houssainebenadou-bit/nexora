@@ -34,6 +34,10 @@ jobs:
           cache: npm
           cache-dependency-path: apps/api/package-lock.json
       - run: npm ci
+      # Dependency security (item 17): fail CI on high/critical
+      # advisories in the API tree. Fix by updating the dependency
+      # (Dependabot PRs), never by lowering this level silently.
+      - run: npm audit --audit-level=high
       - run: npx prisma generate
       - run: npm test
       - run: npm run build
@@ -55,6 +59,13 @@ jobs:
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
       - run: npm ci
+      # Web audit is report-only for now: framework advisories on the
+      # pinned Next 14 line may only be fixable by a major upgrade,
+      # which must be a deliberate, tested change — not a red CI
+      # surprise. Flip to failing once the web tree is clean.
+      # The output is still printed on every run; do not ignore it.
+      - run: npm audit --audit-level=high
+        continue-on-error: true
       - run: npm run build
 
   ai-service:
