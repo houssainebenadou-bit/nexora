@@ -3,7 +3,8 @@
 NEXORA's tenant isolation is enforced **in the application**: every
 query is scoped by the caller's `organizationId` (loaded from the
 Membership row, never trusted from the token alone). PostgreSQL RLS
-(migrations `20261216151000_rls` + `20261216160000_rls_force`) is a
+(migrations `20261216151000_rls` + `20261216160000_rls_force` +
+`20261216170000_rls_child_tables`) is a
 **second layer** underneath it,
 so that a future missing `where: { organizationId }` cannot silently
 leak another organization's rows.
@@ -39,8 +40,9 @@ What is still **not** enforced — do not over-claim:
   would break without it. Those paths rely on app-level checks, not
   on RLS. Removing the branch needs a bypass role or a per-org
   redesign of the identity paths first (see hardening below).
-- **Child line tables** without `organizationId` remain
-  policy-unchecked (see coverage section).
+- **Child line tables** without `organizationId` are covered since
+  migration `20261216170000_rls_child_tables` via `EXISTS` policies
+  on their parent (see coverage section).
 - A **non-owner runtime role** is no longer required for
   enforcement; it remains optional defence-in-depth (least
   privilege: no DDL, no ownership) — runbook below.
@@ -65,12 +67,17 @@ Membership) plus `Organization` itself (policy on `id`).
 
 Not covered, deliberately or by structure:
 
-- **Child line tables without `organizationId`** — `SalesOrderItem`,
-  `PurchaseOrderItem`, `CustomerReturnItem`, `Payslip`. They are only
-  reachable through their RLS-protected parent in app code, but a raw
-  query against them is not policy-checked. Adding `organizationId`
-  to them (or policies via `EXISTS` on the parent) is the follow-up
-  before calling RLS complete.
+- **Child line tables without `organizationId`** — `SalesOrderItem`
+  (parent `SalesOrder`), `PurchaseOrderItem` (parent
+  `PurchaseOrder`), `CustomerReturnItem` (parent `CustomerReturn`)
+  and `Payslip` (parent `PayrollRun`) are covered by migration
+  `20261216170000_rls_child_tables`: RLS enabled + forced with a
+  `tenant_isolation` policy that resolves tenancy through
+  `EXISTS (SELECT 1 FROM <parent> WHERE parent.id = child.<fk>
+  AND parent."organizationId" = current_setting('app.current_org_id', true))`,
+  with the same permissive-unset branch as the parent policies. The
+  parent subquery is itself policy-checked, so a cross-tenant parent
+  is invisible and the child row is hidden/rejected.
 - **Identity/infra tables** — `User`, `RefreshToken`, `AuthToken`,
   `AiRateLimit`, `AuthRateLimit`. Auth flows legitimately run before
   an organization context exists.

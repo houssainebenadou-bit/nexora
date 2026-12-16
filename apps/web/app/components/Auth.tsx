@@ -92,6 +92,7 @@ export default function Auth({
     "checking",
   );
   const [resending, setResending] = useState(false);
+  const [needsVerification, setNeedsVerification] = useState(false);
   const verifyStarted = useRef(false);
 
   // Emailed links land on /?resetToken=… or /?verifyToken=…
@@ -141,24 +142,51 @@ export default function Auth({
         setInfo(d.auth.resetDone);
         return;
       }
-      const session =
-        mode === "login"
-          ? await api.login({ email: email.trim(), password })
-          : await api.register({
-              fullName: fullName.trim(),
-              email: email.trim(),
-              password,
-              organizationName: organizationName.trim(),
-            });
+      if (mode === "register") {
+        // No session before email verification: the API answers a
+        // generic message either way; land on login with guidance.
+        await api.register({
+          fullName: fullName.trim(),
+          email: email.trim(),
+          password,
+          organizationName: organizationName.trim(),
+        });
+        setPassword("");
+        setMode("login");
+        setInfo(d.auth.registerVerifySent);
+        return;
+      }
+      const session = await api.login({ email: email.trim(), password });
       onAuthenticated(session);
     } catch (err) {
-      if (mode === "reset" && err instanceof ApiError && err.status === 400) {
+      if (mode === "login" && err instanceof ApiError && err.status === 403) {
+        // Correct password, unverified email: offer a fresh link.
+        setNeedsVerification(true);
+        setError(d.auth.verifyRequired);
+      } else if (mode === "reset" && err instanceof ApiError && err.status === 400) {
         setError(d.auth.resetInvalid);
       } else {
         setError(errorMessage(err, d));
       }
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function resendVerificationPublic() {
+    if (resending || !email.trim()) return;
+    setResending(true);
+    setError(null);
+    setInfo(null);
+    try {
+      await publicPost("/auth/resend-verification-public", {
+        email: email.trim(),
+      });
+      setInfo(d.auth.registerVerifySent);
+    } catch (err) {
+      setError(errorMessage(err, d));
+    } finally {
+      setResending(false);
     }
   }
 
@@ -262,6 +290,20 @@ export default function Auth({
           </div>
         ) : null}
         {error ? <ErrorBanner message={error} /> : null}
+        {needsVerification && mode === "login" ? (
+          <div className="banner banner-info" role="status">
+            <MailCheck size={16} aria-hidden />
+            <span>{d.auth.verifyNotice}</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-small"
+              onClick={resendVerificationPublic}
+              disabled={resending}
+            >
+              {resending ? d.auth.verifyResending : d.auth.verifyResend}
+            </button>
+          </div>
+        ) : null}
 
         {showVerifyNotice ? (
           <div className="banner banner-info" role="status">
