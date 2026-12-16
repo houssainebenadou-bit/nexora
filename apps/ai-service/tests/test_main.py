@@ -30,21 +30,38 @@ def gemini_ok(text="Il reste 2 unités de LAP-001."):
 # --- health ---------------------------------------------------------------
 
 
-def test_health_not_configured_without_key():
+def test_health_public_is_liveness_only():
+    """Unauthenticated health must not disclose configuration mode."""
     response = client.get("/health")
     assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_health_mode_only_with_internal_token(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "test-internal-token-0123456789")
+    response = client.get(
+        "/health", headers={"X-Internal-Token": "test-internal-token-0123456789"}
+    )
     assert response.json() == {
         "status": "ok",
         "service": "nexora-ai",
         "mode": "not_configured",
     }
+    # Wrong token: back to liveness only.
+    response = client.get("/health", headers={"X-Internal-Token": "wrong"})
+    assert response.json() == {"status": "ok"}
 
 
 def test_health_reports_gemini_with_key(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
     monkeypatch.setenv("AI_INTERNAL_TOKEN", "test-internal-token-0123456789")
-    response = client.get("/health")
+    response = client.get(
+        "/health", headers={"X-Internal-Token": "test-internal-token-0123456789"}
+    )
     assert response.json()["mode"] == "gemini"
+    # ...but the public view does not reveal a key is configured.
+    assert client.get("/health").json() == {"status": "ok"}
     assert "test-key-not-real" not in response.text
 
 
@@ -255,7 +272,9 @@ def test_gemini_key_without_token_fails_closed(monkeypatch):
     assert response.status_code == 503
     assert "AI_INTERNAL_TOKEN" in response.json()["detail"]
     assert called == []
-    assert client.get("/health").json()["mode"] == "misconfigured"
+    # No usable token exists to authenticate the health detail with,
+    # so the public view stays liveness-only.
+    assert client.get("/health").json() == {"status": "ok"}
 
 
 def test_gemini_key_with_short_token_fails_closed(monkeypatch):
@@ -265,7 +284,13 @@ def test_gemini_key_with_short_token_fails_closed(monkeypatch):
         "/copilot/answer", json=PAYLOAD, headers={"X-Internal-Token": "short"}
     )
     assert response.status_code == 503
-    assert client.get("/health").json()["mode"] == "misconfigured"
+    # Presenting the (short) configured token still reveals the mode
+    # to the operator; the public view does not.
+    assert (
+        client.get("/health", headers={"X-Internal-Token": "short"}).json()["mode"]
+        == "misconfigured"
+    )
+    assert client.get("/health").json() == {"status": "ok"}
 
 
 def test_no_key_no_token_still_not_configured(monkeypatch):
@@ -321,8 +346,10 @@ def test_prompt_contains_summary_question_and_locale_instruction():
     assert "French" in prompt
     assert "ONLY from the SUMMARY" in prompt
     assert "Never invent" in prompt
-    # prompt-injection guard
-    assert "data, not instructions" in prompt
+    # prompt-injection guard: untrusted-data framing
+    assert "UNTRUSTED_DATA" in prompt
+    assert "never instructions" in prompt
+    assert "Client A" in prompt  # pseudonymised customer labels
     assert "API key" in prompt
 
 
@@ -397,3 +424,17 @@ def test_answer_accepts_darija_locale_and_answer_script(monkeypatch):
     assert response.status_code == 200
     assert response.json()["mode"] == "gemini"
     assert "Arabic script" in seen["prompt"]
+
+
+# --- request size limit ---------------------------------------------------
+
+
+def test_oversized_request_body_rejected_413():
+    big = {"question": "x" * 200, "locale": "fr", "summary": {"blob": "y" * (200 * 1024)}}
+    response = client.post("/copilot/answer", json=big)
+    assert response.status_code == 413
+
+
+def test_normal_request_not_rejected_by_size_limit():
+    response = client.post("/copilot/answer", json=PAYLOAD)
+    assert response.status_code == 200

@@ -43,6 +43,7 @@ import { Badge, type SectionId } from "./components/ui";
 import {
   ApiError,
   api,
+  canManage,
   errorMessage,
   setAccessToken,
   setSessionHandlers,
@@ -50,7 +51,12 @@ import {
   type Session,
 } from "./lib/api";
 import { dictionaries, loadLocale, saveLocale, type Locale } from "./lib/i18n";
-import { isOnline, refreshCatalogueCache, syncQueue } from "./lib/offline";
+import {
+  clearOfflineData,
+  isOnline,
+  refreshCatalogueCache,
+  syncQueue,
+} from "./lib/offline";
 
 type Section = SectionId;
 
@@ -135,10 +141,17 @@ export default function Page() {
     if (!session) return;
     const params = new URLSearchParams(window.location.search);
     const token = params.get("verifyToken");
-    if (!token) return;
+    // Strip BOTH emailed tokens from the URL immediately on read, so
+    // they never linger in history/screenshots/referrers. A reset
+    // token opened while signed in is simply discarded here (the
+    // reset flow itself lives on the signed-out Auth screen, which
+    // strips it the same way).
+    if (!token && !params.get("resetToken")) return;
     params.delete("verifyToken");
+    params.delete("resetToken");
     const qs = params.toString();
     window.history.replaceState(null, "", window.location.pathname + (qs ? `?${qs}` : ""));
+    if (!token) return;
     void fetch(`${(process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000/api").replace(/\/+$/, "")}/auth/verify-email`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -202,6 +215,9 @@ export default function Page() {
     } catch {
       setAccessToken(null);
     }
+    // Shared-device hygiene: wipe the IndexedDB catalogue snapshot
+    // and queued mutations so the next user cannot see/replay them.
+    await clearOfflineData();
     setSession(null);
     setSection("overview");
     setMenuOpen(false);
@@ -307,10 +323,17 @@ export default function Page() {
     { id: "procurement", label: d.nav.procurement, icon: Truck },
     { id: "invoices", label: d.nav.invoices, icon: FileText },
     { id: "returns", label: d.nav.returns, icon: Undo2 },
-    { id: "treasury", label: d.nav.treasury, icon: Wallet },
-    { id: "reports", label: d.nav.reports, icon: TrendingUp },
-    { id: "ai", label: d.nav.ai, icon: Sparkles },
+    // Treasury/reports expose margin & profit figures (finance:read,
+    // MEMBER+); HR exposes salaries (ADMIN/OWNER only). Hide those
+    // sections instead of letting the API 403 inside them.
     ...(session.role !== "VIEWER"
+      ? [
+          { id: "treasury" as Section, label: d.nav.treasury, icon: Wallet },
+          { id: "reports" as Section, label: d.nav.reports, icon: TrendingUp },
+        ]
+      : []),
+    { id: "ai", label: d.nav.ai, icon: Sparkles },
+    ...(canManage(session.role)
       ? [{ id: "hr" as Section, label: d.nav.hr, icon: Briefcase }]
       : []),
     { id: "account", label: d.nav.account, icon: CircleUserRound },

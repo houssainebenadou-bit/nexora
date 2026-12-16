@@ -13,7 +13,7 @@ Gemini-powered AI copilot that answers from your own operational data.
 It runs as a Docker Compose stack (PostgreSQL + NestJS API + Next.js web +
 FastAPI AI service) and is MIT-licensed.
 
-**Version:** 0.6.0
+**Version:** 0.7.0
 
 **Live demo:** https://nexora-demo-omega.vercel.app — fictional demo data,
 use the demo-account fill button on the login screen. Free-tier hosting,
@@ -21,14 +21,12 @@ so the first load can take a few seconds.
 
 ## Screenshots
 
-<!-- TODO (v0.6.0): real captures pending — see docs/screenshots/README.md
-     for the 2-minute capture steps. Uncomment once the PNGs exist:
 ![NEXORA login](docs/screenshots/login.png)
+
 ![NEXORA dashboard](docs/screenshots/dashboard.png)
--->
-_Login and dashboard screenshots of the live demo are pending capture
-(instructions in [docs/screenshots/README.md](docs/screenshots/README.md));
-the live demo above shows the real UI in the meantime._
+
+![NEXORA HR](docs/screenshots/hr.png)
+_Login, dashboard and HR screenshots of the live demo._
 
 ## Features
 

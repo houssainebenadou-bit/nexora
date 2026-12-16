@@ -4,9 +4,9 @@ import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { Request, Response } from 'express';
 import { AppModule } from '../src/modules/app.module';
-import { getJwtSecret } from '../src/modules/auth.crypto';
-import { corsOrigins } from '../src/modules/cors';
-import { installObservability } from '../src/modules/observability';
+import { getJwtSecret } from '../src/modules/auth/auth.crypto';
+import { corsOrigins } from '../src/modules/common/cors';
+import { installObservability } from '../src/modules/common/observability';
 
 /**
  * Vercel serverless entry point for the NEXORA API.

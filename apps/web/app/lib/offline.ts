@@ -221,6 +221,27 @@ export async function refreshCatalogueCache(organizationId: string): Promise<voi
   }
 }
 
+/**
+ * Wipe BOTH offline stores (catalogue snapshot + mutation queue).
+ * Called on explicit logout so the next user of a shared device
+ * cannot see or replay the previous user's cached customers,
+ * prices and queued orders. Best-effort: failures never block
+ * logout (the stores are also organization-scoped on read).
+ */
+export async function clearOfflineData(): Promise<void> {
+  try {
+    await tx(CATALOGUE_STORE, "readwrite", (store) => store.clear());
+  } catch {
+    // ignore: logout must proceed
+  }
+  try {
+    await tx(QUEUE_STORE, "readwrite", (store) => store.clear());
+  } catch {
+    // ignore: logout must proceed
+  }
+  emitChange();
+}
+
 /* ------------------------------------------------------------------ queue */
 
 export async function listQueue(organizationId?: string): Promise<QueuedItem[]> {

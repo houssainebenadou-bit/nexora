@@ -1,6 +1,23 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 
+/** Transaction client handed to tenant-scoped service code. */
+export type TenantTx = Prisma.TransactionClient;
+
+/**
+ * Options forwarded to the interactive transaction opened by
+ * withOrganization. `isolationLevel` preserves the Serializable
+ * transactions some services already relied on; `timeout`/`maxWait`
+ * (ms) exist because Prisma's 5s interactive-transaction default is
+ * too small for whole-request wraps (backup, imports, AI tools) on a
+ * pooled Neon connection.
+ */
+export interface WithOrganizationOptions {
+  isolationLevel?: Prisma.TransactionIsolationLevel;
+  maxWait?: number;
+  timeout?: number;
+}
+
 /**
  * Neon pooled URLs (host contains "-pooler") need `pgbouncer=true` so
  * Prisma disables prepared statements, and serverless functions should
@@ -40,14 +57,24 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
    *
    * HONEST STATE: this only *enforces* isolation when the app connects
    * as a NON-OWNER role (table owners bypass RLS without FORCE) — see
-   * docs/RLS.md. Until then it is defence-in-depth plumbing and the
-   * application-level `organizationId` filters remain the guarantee.
+   * docs/RLS.md. Until ops switches the runtime role it is
+   * defence-in-depth plumbing and the application-level
+   * `organizationId` filters remain the guarantee. As of v0.6.3 every
+   * tenant-data service path runs inside this helper (auth/identity
+   * paths stay unscoped by design — see docs/RLS.md).
    * All queries in `fn` MUST use the provided `tx` client; using
-   * `this` would run outside the transaction/GUC.
+   * `this` would run outside the transaction/GUC. Never nest
+   * withOrganization (or $transaction) inside `fn`: with
+   * connection_limit=1 serverless pooling the inner transaction would
+   * wait on the connection the outer one holds. Pass `tx` down
+   * instead. Where a service previously opened its own $transaction
+   * (e.g. Serializable), that transaction IS this one — the GUC is
+   * set inside it, there is no double wrap.
    */
   async withOrganization<T>(
     organizationId: string,
-    fn: (tx: Prisma.TransactionClient) => Promise<T>,
+    fn: (tx: TenantTx) => Promise<T>,
+    options: WithOrganizationOptions = {},
   ): Promise<T> {
     if (
       typeof organizationId !== 'string' ||
@@ -56,9 +83,21 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
     ) {
       throw new Error('withOrganization: organizationId is required');
     }
-    return this.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT set_config('app.current_org_id', ${organizationId}, true)`;
-      return fn(tx);
-    });
+    return this.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT set_config('app.current_org_id', ${organizationId}, true)`;
+        return fn(tx);
+      },
+      {
+        // Whole-request wraps do more work than Prisma's 5s default
+        // allows on a cold pooled connection; 15s is the floor,
+        // long paths (backup/import/AI) pass a larger timeout.
+        maxWait: options.maxWait ?? 10_000,
+        timeout: options.timeout ?? 15_000,
+        ...(options.isolationLevel
+          ? { isolationLevel: options.isolationLevel }
+          : {}),
+      },
+    );
   }
 }

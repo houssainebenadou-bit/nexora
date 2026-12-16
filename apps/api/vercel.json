@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "npx prisma generate && if [ -n \"$DATABASE_URL_UNPOOLED\" ]; then DATABASE_URL=\"$DATABASE_URL_UNPOOLED\" npx prisma migrate deploy && npx prisma db seed; elif [ -n \"$DIRECT_URL\" ]; then DATABASE_URL=\"$DIRECT_URL\" npx prisma migrate deploy && npx prisma db seed; else echo \"WARNING: no DATABASE_URL_UNPOOLED/DIRECT_URL - skipping migrate and seed\"; fi && npm run build",
+  "buildCommand": "bash scripts/vercel-build.sh",
   "framework": null,
   "functions": {
     "api/index.ts": {

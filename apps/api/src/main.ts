@@ -3,9 +3,9 @@ import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './modules/app.module';
-import { getJwtSecret } from './modules/auth.crypto';
-import { corsOrigins } from './modules/cors';
-import { installObservability } from './modules/observability';
+import { getJwtSecret } from './modules/auth/auth.crypto';
+import { corsOrigins } from './modules/common/cors';
+import { installObservability } from './modules/common/observability';
 
 export { corsOrigins };
 
