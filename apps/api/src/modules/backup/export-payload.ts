@@ -1,0 +1,392 @@
+/** Whitelist serialisation of exported rows into the backup JSON
+ * shape (split from backup.service.ts). Rows arrive org-scoped
+ * from export.ts; no secrets are present in them. */
+import { moneyString } from '../common/common';
+import { BACKUP_SCHEMA_VERSION } from './validation-helpers';
+
+export interface BackupExportRows {
+  organization: Record<string, any>;
+  categories: Array<Record<string, any>>;
+  warehouses: Array<Record<string, any>>;
+  products: Array<Record<string, any>>;
+  stockLevels: Array<Record<string, any>>;
+  movements: Array<Record<string, any>>;
+  customers: Array<Record<string, any>>;
+  orders: Array<Record<string, any>>;
+  suppliers: Array<Record<string, any>>;
+  purchaseOrders: Array<Record<string, any>>;
+  invoices: Array<Record<string, any>>;
+  deliveryNotes: Array<Record<string, any>>;
+  customerReturns: Array<Record<string, any>>;
+  lots: Array<Record<string, any>>;
+  expenses: Array<Record<string, any>>;
+  purchaseReceipts: Array<Record<string, any>>;
+  promoCodes: Array<Record<string, any>>;
+  employees: Array<Record<string, any>>;
+  attendance: Array<Record<string, any>>;
+  leaveRequests: Array<Record<string, any>>;
+  payrollRuns: Array<Record<string, any>>;
+  payslips: Array<Record<string, any>>;
+  employeeDocuments: Array<Record<string, any>>;
+  notifications: Array<Record<string, any>>;
+  auditEvents: Array<Record<string, any>>;
+}
+
+export function buildBackupPayload(rows: BackupExportRows, includeAudit: boolean) {
+  const { organization, categories, warehouses, products, stockLevels, movements, customers, orders, suppliers, purchaseOrders, invoices, deliveryNotes, customerReturns, lots, expenses, purchaseReceipts, promoCodes, employees, attendance, leaveRequests, payrollRuns, payslips, employeeDocuments, notifications, auditEvents } = rows;
+return {
+  schemaVersion: BACKUP_SCHEMA_VERSION,
+  exportedAt: new Date().toISOString(),
+  organization: {
+    name: organization.name,
+    legalName: organization.legalName ?? null,
+    ice: organization.ice ?? null,
+    taxId: organization.taxId ?? null,
+    rc: organization.rc ?? null,
+    address: organization.address ?? null,
+    phone: organization.phone ?? null,
+  },
+  categories: categories.map((c) => ({
+    id: c.id,
+    name: c.name,
+    createdAt: c.createdAt,
+  })),
+  warehouses: warehouses.map((w) => ({
+    id: w.id,
+    name: w.name,
+    code: w.code ?? null,
+    isDefault: w.isDefault,
+    archivedAt: w.archivedAt ?? null,
+    createdAt: w.createdAt,
+    updatedAt: w.updatedAt,
+  })),
+  products: products.map((p) => ({
+    id: p.id,
+    categoryId: p.categoryId ?? null,
+    name: p.name,
+    sku: p.sku,
+    unitPrice: moneyString(p.unitPrice),
+    costPrice: moneyString(p.costPrice ?? 0),
+    taxRate: p.taxRate ?? 20,
+    stock: p.stock,
+    reorderLevel: p.reorderLevel,
+    trackLots: p.trackLots ?? false,
+    archivedAt: p.archivedAt ?? null,
+    createdAt: p.createdAt,
+    updatedAt: p.updatedAt,
+  })),
+  stockLevels: stockLevels.map((l) => ({
+    id: l.id,
+    productId: l.productId,
+    warehouseId: l.warehouseId,
+    quantity: l.quantity,
+  })),
+  movements: movements.map((m) => ({
+    id: m.id,
+    productId: m.productId,
+    warehouseId: m.warehouseId ?? null,
+    transferGroupId: m.transferGroupId ?? null,
+    quantity: m.quantity,
+    reason: m.reason,
+    createdAt: m.createdAt,
+  })),
+  customers: customers.map((c) => ({
+    id: c.id,
+    name: c.name,
+    email: c.email ?? null,
+    phone: c.phone ?? null,
+    address: c.address ?? null,
+    notes: c.notes ?? null,
+    discountPercent: moneyString(c.discountPercent ?? 0),
+    archivedAt: c.archivedAt ?? null,
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+  })),
+  orders: orders.map((o) => ({
+    id: o.id,
+    customerId: o.customerId,
+    customerName: o.customerName,
+    warehouseId: o.warehouseId ?? null,
+    status: o.status,
+    total: moneyString(o.total),
+    discountTotal: moneyString(o.discountTotal ?? 0),
+    discountLabel: o.discountLabel ?? null,
+    promoCodeId: o.promoCodeId ?? null,
+    idempotencyKey: o.idempotencyKey,
+    createdAt: o.createdAt,
+    updatedAt: o.updatedAt,
+    items: o.items.map((item: Record<string, any>) => ({
+      id: item.id,
+      productId: item.productId,
+      productName: item.productName,
+      sku: item.sku,
+      unitPrice: moneyString(item.unitPrice),
+      costPrice: moneyString(item.costPrice ?? 0),
+      quantity: item.quantity,
+      lineTotal: moneyString(item.lineTotal),
+      lotAllocations: item.lotAllocations ?? null,
+    })),
+  })),
+  suppliers: suppliers.map((s) => ({
+    id: s.id,
+    name: s.name,
+    email: s.email ?? null,
+    phone: s.phone ?? null,
+    address: s.address ?? null,
+    ice: s.ice ?? null,
+    archivedAt: s.archivedAt ?? null,
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+  })),
+  purchaseOrders: purchaseOrders.map((po) => ({
+    id: po.id,
+    supplierId: po.supplierId,
+    supplierName: po.supplierName,
+    status: po.status,
+    total: moneyString(po.total),
+    createdAt: po.createdAt,
+    updatedAt: po.updatedAt,
+    items: po.items.map((item: Record<string, any>) => ({
+      id: item.id,
+      productId: item.productId,
+      productName: item.productName,
+      sku: item.sku,
+      quantity: item.quantity,
+      receivedQty: item.receivedQty,
+      unitCost: moneyString(item.unitCost),
+      lineTotal: moneyString(item.lineTotal),
+    })),
+  })),
+  invoices: invoices.map((inv) => ({
+    id: inv.id,
+    orderId: inv.orderId,
+    number: inv.number,
+    issuedAt: inv.issuedAt,
+    dueDate: inv.dueDate,
+    paidAt: inv.paidAt ?? null,
+    status: inv.status,
+    subtotalHt: moneyString(inv.subtotalHt),
+    discountHt: moneyString(inv.discountHt ?? 0),
+    discountLabel: inv.discountLabel ?? null,
+    totalTva: moneyString(inv.totalTva),
+    totalTtc: moneyString(inv.totalTtc),
+    customerSnapshot: inv.customerSnapshot,
+    orgSnapshot: inv.orgSnapshot,
+    lines: inv.lines,
+    createdAt: inv.createdAt,
+    updatedAt: inv.updatedAt,
+  })),
+  deliveryNotes: deliveryNotes.map((n) => ({
+    id: n.id,
+    orderId: n.orderId,
+    number: n.number,
+    status: n.status,
+    warehouseId: n.warehouseId ?? null,
+    warehouseName: n.warehouseName ?? null,
+    customerName: n.customerName,
+    recipientName: n.recipientName,
+    deliveryAddress: n.deliveryAddress ?? null,
+    deliveryDate: n.deliveryDate ?? null,
+    deliveredAt: n.deliveredAt ?? null,
+    receivedBy: n.receivedBy ?? null,
+    items: n.items,
+    customerSnapshot: n.customerSnapshot,
+    orgSnapshot: n.orgSnapshot,
+    createdAt: n.createdAt,
+    updatedAt: n.updatedAt,
+  })),
+  customerReturns: customerReturns.map((r) => ({
+    id: r.id,
+    orderId: r.orderId,
+    invoiceId: r.invoiceId ?? null,
+    customerId: r.customerId,
+    customerName: r.customerName,
+    warehouseId: r.warehouseId ?? null,
+    warehouseName: r.warehouseName ?? null,
+    number: r.number,
+    status: r.status,
+    reason: r.reason ?? null,
+    subtotalHt: moneyString(r.subtotalHt),
+    totalTva: moneyString(r.totalTva),
+    totalTtc: moneyString(r.totalTtc),
+    customerSnapshot: r.customerSnapshot,
+    orgSnapshot: r.orgSnapshot,
+    confirmedAt: r.confirmedAt,
+    cancelledAt: r.cancelledAt ?? null,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+    items: r.items.map((item: Record<string, any>) => ({
+      id: item.id,
+      orderItemId: item.orderItemId ?? null,
+      productId: item.productId,
+      productName: item.productName,
+      sku: item.sku,
+      condition: item.condition,
+      quantity: item.quantity,
+      unitPrice: moneyString(item.unitPrice),
+      costPrice: moneyString(item.costPrice ?? 0),
+      taxRate: item.taxRate ?? 20,
+      lineHt: moneyString(item.lineHt),
+      lineTva: moneyString(item.lineTva),
+      lineTtc: moneyString(item.lineTtc),
+      lotAllocations: item.lotAllocations ?? null,
+    })),
+  })),
+  lots: lots.map((l) => ({
+    id: l.id,
+    productId: l.productId,
+    warehouseId: l.warehouseId,
+    lotNumber: l.lotNumber,
+    expiryDate: l.expiryDate ?? null,
+    quantity: l.quantity,
+    receivedAt: l.receivedAt,
+    createdAt: l.createdAt,
+    updatedAt: l.updatedAt,
+  })),
+  expenses: expenses.map((e) => ({
+    id: e.id,
+    category: e.category,
+    label: e.label,
+    amount: moneyString(e.amount),
+    date: e.date,
+    paymentMethod: e.paymentMethod ?? 'CASH',
+    supplierId: e.supplierId ?? null,
+    note: e.note ?? null,
+    createdAt: e.createdAt,
+    updatedAt: e.updatedAt,
+  })),
+  purchaseReceipts: purchaseReceipts.map((r) => ({
+    id: r.id,
+    purchaseOrderId: r.purchaseOrderId,
+    productId: r.productId,
+    warehouseId: r.warehouseId ?? null,
+    quantity: r.quantity,
+    unitCost: moneyString(r.unitCost),
+    total: moneyString(r.total),
+    createdAt: r.createdAt,
+  })),
+  promoCodes: promoCodes.map((c) => ({
+    id: c.id,
+    code: c.code,
+    type: c.type,
+    value: moneyString(c.value),
+    minSubtotalHt:
+      c.minSubtotalHt === null || c.minSubtotalHt === undefined
+        ? null
+        : moneyString(c.minSubtotalHt),
+    maxUses: c.maxUses ?? null,
+    usedCount: c.usedCount ?? 0,
+    validFrom: c.validFrom ?? null,
+    validUntil: c.validUntil ?? null,
+    active: c.active ?? true,
+    customerId: c.customerId ?? null,
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+  })),
+  employees: employees.map((e) => ({
+    id: e.id,
+    firstName: e.firstName,
+    lastName: e.lastName,
+    email: e.email ?? null,
+    phone: e.phone ?? null,
+    cin: e.cin ?? null,
+    position: e.position,
+    department: e.department ?? null,
+    contractType: e.contractType ?? 'CDI',
+    hireDate: e.hireDate,
+    endDate: e.endDate ?? null,
+    baseSalary: moneyString(e.baseSalary),
+    dependents: e.dependents ?? 0,
+    archivedAt: e.archivedAt ?? null,
+    createdAt: e.createdAt,
+    updatedAt: e.updatedAt,
+  })),
+  attendance: attendance.map((a) => ({
+    id: a.id,
+    employeeId: a.employeeId,
+    date: a.date,
+    status: a.status ?? 'PRESENT',
+    note: a.note ?? null,
+    createdAt: a.createdAt,
+    updatedAt: a.updatedAt,
+  })),
+  leaveRequests: leaveRequests.map((l) => ({
+    id: l.id,
+    employeeId: l.employeeId,
+    type: l.type ?? 'ANNUAL',
+    startDate: l.startDate,
+    endDate: l.endDate,
+    status: l.status ?? 'PENDING',
+    reason: l.reason ?? null,
+    // decidedById (user id) is not exported.
+    createdAt: l.createdAt,
+    updatedAt: l.updatedAt,
+  })),
+  payrollRuns: payrollRuns.map((r) => ({
+    id: r.id,
+    periodYear: r.periodYear,
+    periodMonth: r.periodMonth,
+    status: r.status ?? 'DRAFT',
+    totalGross: moneyString(r.totalGross ?? 0),
+    totalNet: moneyString(r.totalNet ?? 0),
+    totalWithheld: moneyString(r.totalWithheld ?? 0),
+    // createdById (user id) is not exported.
+    finalizedAt: r.finalizedAt ?? null,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+  })),
+  payslips: payslips.map((slip) => ({
+    id: slip.id,
+    payrollRunId: slip.payrollRunId,
+    employeeId: slip.employeeId,
+    employeeName: slip.employeeName,
+    position: slip.position,
+    baseSalary: moneyString(slip.baseSalary),
+    workedDays: slip.workedDays,
+    absentDays: slip.absentDays,
+    gross: moneyString(slip.gross),
+    cnss: moneyString(slip.cnss),
+    amo: moneyString(slip.amo),
+    ir: moneyString(slip.ir),
+    net: moneyString(slip.net),
+    breakdown: slip.breakdown,
+    createdAt: slip.createdAt,
+  })),
+  // Metadata only (see the select above): no `data` blob, no
+  // uploadedById. Import does not recreate document rows.
+  employeeDocuments: employeeDocuments.map((d) => ({
+    id: d.id,
+    employeeId: d.employeeId,
+    name: d.name,
+    mimeType: d.mimeType,
+    sizeBytes: d.sizeBytes,
+    createdAt: d.createdAt,
+  })),
+  notifications: notifications.map((n) => ({
+    id: n.id,
+    type: n.type,
+    severity: n.severity,
+    entityType: n.entityType ?? null,
+    entityId: n.entityId ?? null,
+    dedupeKey: n.dedupeKey,
+    params: n.params,
+    readAt: n.readAt ?? null,
+    resolvedAt: n.resolvedAt ?? null,
+    createdAt: n.createdAt,
+    updatedAt: n.updatedAt,
+  })),
+  ...(includeAudit
+    ? {
+        auditEvents: auditEvents.map((e) => ({
+          id: e.id,
+          actorName: e.actorName ?? null,
+          action: e.action,
+          entity: e.entity,
+          entityId: e.entityId ?? null,
+          metadata: e.metadata ?? null,
+          createdAt: e.createdAt,
+        })),
+      }
+    : {}),
+};
+}

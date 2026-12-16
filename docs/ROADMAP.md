@@ -100,6 +100,30 @@ Password reset and email verification delivered in v0.6.0 (SMTP env).
   scheduled workflow template, RLS policies as second isolation layer
   (enforcement steps in docs/RLS.md — not yet enforcing on the demo).
 
+## Milestone 8 — Hardening & organization (v0.7.0, local — not yet deployed)
+
+Prepared and verified locally only; not pushed, not deployed, and
+its new migrations (`20261216170000_rls_child_tables`,
+`20261216170100_idempotency_and_ai_usage`) have not been applied to
+any production/demo database — deploying v0.7.0 requires
+`prisma migrate deploy` against the target database.
+
+- RLS policies (enabled + forced) extended to the child line tables
+  (`SalesOrderItem`, `PurchaseOrderItem`, `CustomerReturnItem`,
+  `Payslip`) via parent-row tenancy; unscoped identity/seed paths
+  still rely on the permissive-unset branch (`docs/RLS.md`).
+- Finer-grained server-side permissions (HR/finance visibility,
+  VIEWER redaction).
+- Mandatory email verification before any session is issued.
+- AI privacy (pseudonymised customers, no contact fields, content
+  never audit-logged) and DB-backed AI usage limits (per user /
+  per organization per minute, global daily cap).
+- Offline browser data wiped on logout; bounded pagination on list
+  endpoints.
+- Frontend Vitest suite (37 tests) next to the API's 407 Jest tests.
+- Oversized API files split; `apps/api/src/modules/` reorganized
+  into per-feature folders (file names unchanged).
+
 ## Next — remaining work
 
 ### Operations modules

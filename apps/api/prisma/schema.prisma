@@ -117,9 +117,10 @@ model User {
   // it is only a hint and is always re-validated against Membership.
   lastOrganizationId String?
   // Set when the user proves control of the email (verification link).
-  // Login is NOT blocked while unverified (demo/seed users are seeded
-  // verified); the flag is surfaced in the UI and required for
-  // sensitive account actions documented in README.
+  // Registration issues NO session and login/refresh are blocked
+  // until verified (demo/seed users are seeded verified, so the demo
+  // login is unaffected). A public, enumeration-safe resend endpoint
+  // lets an unverified user request a fresh link.
   emailVerifiedAt    DateTime?
   createdAt          DateTime       @default(now())
   updatedAt          DateTime       @updatedAt
@@ -272,6 +273,10 @@ model SalesOrder {
   promoCodeId    String?
   promoCode      PromoCode?       @relation(fields: [promoCodeId], references: [id], onDelete: SetNull)
   idempotencyKey String
+  // SHA-256 of the canonical create payload; a replayed key with a
+  // different payload hash is rejected (409). Null for orders created
+  // before the column existed (service falls back to content compare).
+  idempotencyHash String?
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
   items          SalesOrderItem[]
@@ -699,6 +704,20 @@ model CustomerReturnCounter {
 // reset per serverless instance. One row per user; the service
 // atomically increments/resets it with a single upsert. Operational
 // state only: never included in organization backups.
+// Generic fixed-window AI quota counters for scopes beyond the
+// per-user minute limit: per-organization per-minute
+// (key = "org:<organizationId>") and one global per-day cap
+// (key = "global:day"). Identity/infra table: no RLS policy, never
+// included in organization backups.
+model AiUsageLimit {
+  key         String   @id
+  windowStart DateTime
+  count       Int      @default(0)
+  updatedAt   DateTime @updatedAt
+
+  @@index([windowStart])
+}
+
 model AiRateLimit {
   userId      String   @id
   user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)

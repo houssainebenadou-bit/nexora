@@ -32,10 +32,11 @@ same file sets listed at the end of this document).
 3. Cross-site cookie: web and API are different sites
    (`*.vercel.app` is a public suffix), so the refresh cookie must be
    `SameSite=None; Secure`. `cookieAttributes()` in
-   `apps/api/src/modules/auth.controller.ts` emits exactly that when
-   `COOKIE_SECURE=true` (`SameSite=Lax` locally). CSRF defence for the
-   cookie-authenticated POSTs (refresh/logout) is the Origin
-   allow-list check in `auth.controller.ts` (`assertOriginAllowed`,
+   `apps/api/src/modules/auth/auth.controller.ts` emits exactly that when
+   `COOKIE_SECURE=true` (`SameSite=Strict` locally; same-site HTTPS
+   deployments can tighten with `COOKIE_SAMESITE=strict`). CSRF defence for the
+   cookie-authenticated POSTs (refresh/logout) is the mandatory Origin
+   allow-list check (missing Origin is rejected) in `auth.controller.ts` (`assertOriginAllowed`,
    against `CORS_ORIGIN`); every other endpoint needs a Bearer token,
    which a cross-site request cannot attach, so no extra
    custom-header requirement is needed.
@@ -44,6 +45,19 @@ same file sets listed at the end of this document).
    reports `not_configured` (no `AI_SERVICE_URL` is set) and the rest
    of the app works; set the variables anyway so it lights up when
    the code lands.
+
+## v0.7.0 note (local, not yet deployed)
+
+v0.7.0 is prepared and verified locally only — nothing has been
+pushed or deployed, and the live demo still runs the previously
+deployed build. It adds two Prisma migrations
+(`20261216170000_rls_child_tables` and
+`20261216170100_idempotency_and_ai_usage`) that have **not** been
+applied to any production/demo database. Deploying v0.7.0 therefore
+requires running `prisma migrate deploy` against the target
+database (the API build command in Step 2 already does this) before
+or as part of the deploy — do not ship the v0.7.0 code against an
+unmigrated database.
 
 ## Step 1 — Create the Neon database
 
@@ -67,10 +81,12 @@ same file sets listed at the end of this document).
 ## Step 2 — Create the API Vercel project
 
 1. New Vercel project, framework preset **Other**, **Root Directory
-   `apps/api`**, Node.js version **20.x** (project settings).
+   `apps/api`**, Node.js version **22.x** (project settings).
    `apps/api/vercel.json` already sets the install command
    (`npm ci --include=dev` — devDependencies are required: Nest CLI,
    TypeScript, Prisma CLI, ts-node for the seed), the build command
+   (`bash scripts/vercel-build.sh` — the migrate/seed logic lives in
+   that script because Vercel caps buildCommand at 256 characters)
    and the function config; do not override them in the dashboard.
 2. Set **all** of these environment variables (Production; add to
    Preview too if you deploy previews):
@@ -148,7 +164,7 @@ any future schema change if you keep `DIRECT_URL` out of Vercel.
 ## Step 3 — Create the web Vercel project
 
 1. New Vercel project, framework preset **Next.js**, **Root Directory
-   `apps/web`**, Node.js **20.x**. `apps/web/vercel.json` pins the
+   `apps/web`**, Node.js **22.x**. `apps/web/vercel.json` pins the
    framework and install/build commands (`npm ci --include=dev`,
    `npm run build`); `output: 'standalone'` in `next.config.js` is
    for Docker and is harmless on Vercel.
