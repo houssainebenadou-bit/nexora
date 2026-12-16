@@ -20,6 +20,49 @@ import { SuppliersService } from './suppliers.service';
 const ORG_ID = 'org-1';
 const auth: AuthContext = { userId: 'admin-1', organizationId: ORG_ID, role: 'ADMIN' };
 const fakeAudit = () => ({ recordFor: jest.fn().mockResolvedValue(undefined) });
+/**
+ * RLS fake for PrismaService.withOrganization: runs the callback
+ * with a client merging the prisma fake and the tx fake delegate by
+ * delegate. When both fakes define the same method, the call goes
+ * to whichever mock the test configured (tx wins when both are
+ * configured), so existing assertions on prisma.* / tx.* keep
+ * recording the calls they always did. Without a tx fake the
+ * callback receives the prisma fake itself.
+ */
+function withOrganizationFake(getPrisma: () => any, tx?: any) {
+  return jest.fn(
+    async (_organizationId: string, fn: (t: any) => unknown) => {
+      const prisma = getPrisma();
+      if (!tx) return fn(prisma);
+      const merged: Record<string, any> = { ...prisma };
+      for (const [key, delegate] of Object.entries<any>(tx)) {
+        const base = prisma[key] ?? {};
+        const combined: Record<string, any> = { ...base, ...delegate };
+        for (const [method, txFn] of Object.entries<any>(delegate)) {
+          const prismaFn = base[method];
+          if (
+            typeof txFn === 'function' &&
+            typeof prismaFn === 'function' &&
+            txFn !== prismaFn
+          ) {
+            combined[method] = jest.fn((...args: any[]) => {
+              const txConfigured =
+                txFn.getMockImplementation?.() !== undefined;
+              const prismaConfigured =
+                prismaFn.getMockImplementation?.() !== undefined;
+              const target =
+                txConfigured || !prismaConfigured ? txFn : prismaFn;
+              return target(...args);
+            });
+          }
+        }
+        merged[key] = combined;
+      }
+      return fn(merged);
+    },
+  );
+}
+
 
 async function errorsFor<T extends object>(
   cls: new () => T,
@@ -40,6 +83,7 @@ describe('SuppliersService', () => {
         update: jest.fn(),
       },
       purchaseOrder: { groupBy: jest.fn().mockResolvedValue([]) },
+      withOrganization: withOrganizationFake(() => prisma),
     };
     return {
       service: new SuppliersService(prisma as never, fakeAudit() as never),
@@ -75,6 +119,10 @@ describe('SuppliersService', () => {
       { supplierId: 'sup-1', _count: { _all: 2 }, _sum: { total: '9000.00' } },
     ]);
     const listed = await service.list(ORG_ID);
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+    );
     expect(listed[0]).toMatchObject({ purchaseOrderCount: 2, totalPurchased: 9000 });
 
     prisma.supplier.findFirst.mockResolvedValue(row);
@@ -107,6 +155,7 @@ describe('Organization settings', () => {
           ice: '001234567000089',
         }),
       },
+      withOrganization: withOrganizationFake(() => prisma),
     };
     const service = new OrganizationService(prisma as never, audit as never);
     const result = await service.updateSettings(auth, {
@@ -119,14 +168,15 @@ describe('Organization settings', () => {
       where: { id: ORG_ID },
       data: { legalName: 'Alpha SARL', ice: '001234567000089', rc: null },
     });
-    expect(audit.recordFor).toHaveBeenCalledWith(
+    // First six args as before; a 7th (the scoped tx) is now passed.
+    expect(audit.recordFor.mock.calls[0].slice(0, 6)).toEqual([
       auth,
       ORG_ID,
       'organization.settings',
       'organization',
       ORG_ID,
       { fields: ['legalName', 'ice', 'rc'] },
-    );
+    ]);
   });
 
   it('validates ICE as exactly 15 digits in settings and supplier DTOs', async () => {
@@ -205,16 +255,18 @@ describe('MembersService audit wiring', () => {
           user: { fullName: 'Bee', email: 'b@example.com' },
         }),
       },
+      withOrganization: withOrganizationFake(() => prisma),
     };
     const service = new MembersService(prisma as never, audit as never);
     await service.add(auth, { email: 'b@example.com', role: 'MEMBER' });
-    expect(audit.recordFor).toHaveBeenCalledWith(
+    // First six args as before; a 7th (the scoped tx) is now passed.
+    expect(audit.recordFor.mock.calls[0].slice(0, 6)).toEqual([
       auth,
       ORG_ID,
       'member.add',
       'member',
       'user-2',
       { role: 'MEMBER' },
-    );
+    ]);
   });
 });

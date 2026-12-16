@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -71,6 +72,8 @@ const GENERIC_FORGOT_MESSAGE =
 
 @Injectable()
 export class AuthService {
+  private readonly logger = new Logger(AuthService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService = new AuditService(prisma),
@@ -206,7 +209,7 @@ export class AuthService {
           },
         },
       ];
-      await this.audit.record(this.prisma, {
+      await this.audit.recordScoped({
         orgId: organization.id,
         actorId: user.id,
         actorName: user.fullName,
@@ -240,7 +243,7 @@ export class AuthService {
 
     const memberships = await this.membershipsOf(user.id);
     const active = this.pickActive(user, memberships);
-    await this.audit.record(this.prisma, {
+    await this.audit.recordScoped({
       orgId: active.organizationId,
       actorId: user.id,
       actorName: user.fullName,
@@ -329,7 +332,7 @@ export class AuthService {
     });
     const organizationId = stored?.user?.lastOrganizationId;
     if (stored && !stored.revokedAt && organizationId) {
-      await this.audit.record(this.prisma, {
+      await this.audit.recordScoped({
         orgId: organizationId,
         actorId: stored.userId,
         actorName: stored.user?.fullName ?? null,
@@ -441,7 +444,7 @@ export class AuthService {
     action: string,
   ): Promise<void> {
     if (!organizationId) return;
-    await this.audit.record(this.prisma, {
+    await this.audit.recordScoped({
       orgId: organizationId,
       actorId: user.id,
       actorName: user.fullName,
@@ -468,9 +471,15 @@ export class AuthService {
 
   /**
    * Always resolves with the same generic message whether or not the
-   * email is registered (no account enumeration). The mail send is
-   * not awaited so SMTP latency does not leak account existence
-   * either; the token row is created before responding.
+   * email is registered (no account enumeration in the response).
+   * The mail send IS awaited: on serverless (Vercel) the instance
+   * freezes once the response is sent, so a fire-and-forget SMTP
+   * conversation is killed mid-flight and the reset email never
+   * leaves. Trade-off: response latency for a registered email now
+   * includes the SMTP round-trip (bounded by the mailer timeout),
+   * which is a weak timing signal; the rate limiter on this route
+   * keeps it from being probed at scale. Delivery failure still
+   * returns the same generic message.
    */
   async forgotPassword(dto: ForgotPasswordDto): Promise<{ message: string }> {
     const email = dto.email.trim().toLowerCase();
@@ -481,9 +490,18 @@ export class AuthService {
         'PASSWORD_RESET',
         PASSWORD_RESET_TTL_MS,
       );
-      void this.mailer
+      const result = await this.mailer
         .sendPasswordReset(user.email, rawToken)
-        .catch(() => undefined);
+        .catch(() => ({ delivered: false, reason: 'send_failed' as const }));
+      if (!result.delivered) {
+        // Reason class only — never the token or link.
+        this.logger.warn(
+          JSON.stringify({
+            event: 'auth.password_reset_mail_not_delivered',
+            reason: result.reason ?? 'send_failed',
+          }),
+        );
+      }
       await this.auditAuthEvent(
         user,
         await this.auditOrgId(user.id),

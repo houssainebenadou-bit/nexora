@@ -66,7 +66,9 @@ export function smtpConfigFromEnv(
     host,
     port,
     user,
-    pass: env.SMTP_PASS || undefined,
+    // Trimmed: a key pasted into a dashboard env field often picks
+    // up a trailing newline/space, which AUTH would reject.
+    pass: env.SMTP_PASS?.trim() || undefined,
     from: env.SMTP_FROM?.trim() || user || 'no-reply@nexora.local',
     secure: env.SMTP_SECURE === 'true' || port === 465,
     startTls: env.SMTP_STARTTLS !== 'false',
@@ -86,6 +88,21 @@ export function encodeHeader(value: string): string {
   return `=?UTF-8?B?${Buffer.from(value, 'utf8').toString('base64')}?=`;
 }
 
+/**
+ * EHLO identity. Some relays (Brevo included) are stricter about
+ * non-FQDN greetings, so prefer the public web hostname from
+ * APP_BASE_URL; fall back to a local name for dev.
+ */
+export function ehloHostname(env: NodeJS.ProcessEnv = process.env): string {
+  try {
+    const host = new URL(appBaseUrl(env)).hostname;
+    if (host.includes('.') && host !== 'localhost') return host;
+  } catch {
+    // malformed APP_BASE_URL — fall through
+  }
+  return 'nexora.local';
+}
+
 /** Extract the bare address from `Name <addr>` or a plain address. */
 export function bareAddress(value: string): string {
   const match = value.match(/<([^>]+)>/);
@@ -100,11 +117,16 @@ export function buildMessage(
   const body = Buffer.from(message.text, 'utf8')
     .toString('base64')
     .replace(/.{76}/g, '$&\r\n');
+  const fromDomain = bareAddress(config.from).split('@')[1] || 'nexora.local';
+  const messageId = `<${date.getTime()}.${Math.random()
+    .toString(36)
+    .slice(2, 12)}@${fromDomain}>`;
   return [
     `From: ${config.from}`,
     `To: ${message.to}`,
     `Subject: ${encodeHeader(message.subject)}`,
     `Date: ${date.toUTCString()}`,
+    `Message-ID: ${messageId}`,
     'MIME-Version: 1.0',
     'Content-Type: text/plain; charset="UTF-8"',
     'Content-Transfer-Encoding: base64',
@@ -132,6 +154,8 @@ class SmtpSession {
     reject: (error: Error) => void;
   }[] = [];
   private pending: string[] = [];
+  /** Completed replies that arrived before readReply() was called. */
+  private ready: SmtpReply[] = [];
   private failure: Error | null = null;
 
   constructor(private socket: Socket) {
@@ -172,11 +196,14 @@ class SmtpSession {
         };
         const waiter = this.waiters.shift();
         if (waiter) waiter.resolve(reply);
+        else this.ready.push(reply);
       }
     }
   }
 
   readReply(): Promise<SmtpReply> {
+    const queued = this.ready.shift();
+    if (queued) return Promise.resolve(queued);
     if (this.failure) return Promise.reject(this.failure);
     return new Promise((resolve, reject) => {
       this.waiters.push({ resolve, reject });
@@ -206,6 +233,7 @@ class SmtpSession {
     plain.removeAllListeners('close');
     this.buffer = '';
     this.pending = [];
+    this.ready = [];
     const secureSocket = tlsConnect({
       socket: plain,
       servername: host,
@@ -263,7 +291,7 @@ async function smtpSend(
     if (greeting.code !== 220) {
       throw new Error(`SMTP greeting failed (${greeting.code})`);
     }
-    const ehloName = 'nexora.local';
+    const ehloName = ehloHostname();
     let ehlo = await session.command(`EHLO ${ehloName}`, [250]);
     const advertisesStartTls = ehlo.lines.some((line) =>
       /STARTTLS/i.test(line),
@@ -272,6 +300,16 @@ async function smtpSend(
       await session.command('STARTTLS', [220]);
       await session.upgradeToTls(config.host);
       ehlo = await session.command(`EHLO ${ehloName}`, [250]);
+    } else if (
+      !config.secure &&
+      config.startTls &&
+      config.user &&
+      config.pass &&
+      !['127.0.0.1', 'localhost', '::1'].includes(config.host)
+    ) {
+      // Never send AUTH credentials in plaintext to a remote relay
+      // that did not offer STARTTLS (e.g. Brevo on 587 always does).
+      throw new Error('SMTP STARTTLS not advertised by server');
     }
     if (config.user && config.pass) {
       await session.command('AUTH LOGIN', [334]);

@@ -89,7 +89,29 @@ export class AuditService {
     }
   }
 
-  /** Convenience wrapper used after a mutation has committed. */
+  /**
+   * Record with no caller transaction (auth/identity paths): opens
+   * its own org-scoped transaction so the audit insert is never an
+   * unscoped tenant write. Best-effort like record().
+   */
+  async recordScoped(entry: AuditEntry): Promise<void> {
+    try {
+      await this.prisma.withOrganization(entry.orgId, (tx) =>
+        this.record(tx, entry),
+      );
+    } catch {
+      // Best-effort by design; see class doc.
+    }
+  }
+
+  /**
+   * Convenience wrapper. Callers already inside
+   * PrismaService.withOrganization MUST pass their `tx` as `client`
+   * so the audit row commits with the mutation and runs under the
+   * same RLS GUC. Without a client (auth/identity paths, or after a
+   * transaction has committed) the write opens its own org-scoped
+   * transaction so it is never an unscoped tenant write.
+   */
   async recordFor(
     auth: { organizationId: string; userId: string } | undefined,
     organizationId: string,
@@ -97,15 +119,28 @@ export class AuditService {
     entity: string,
     entityId?: string | null,
     metadata?: Record<string, unknown> | null,
+    client?: unknown,
   ): Promise<void> {
-    await this.record(this.prisma, {
+    const entry: AuditEntry = {
       orgId: organizationId,
       actorId: auth?.userId ?? null,
       action,
       entity,
       entityId: entityId ?? null,
       metadata: metadata ?? null,
-    });
+    };
+    if (client) {
+      await this.record(client, entry);
+      return;
+    }
+    try {
+      await this.prisma.withOrganization(organizationId, (tx) =>
+        this.record(tx, entry),
+      );
+    } catch {
+      // Best-effort by design; see class doc. (record() already
+      // swallows its own failures; this covers opening the tx.)
+    }
   }
 
   async list(organizationId: string, filters: AuditFilters = {}) {
@@ -120,31 +155,35 @@ export class AuditService {
       ...(filters.entity ? { entity: filters.entity } : {}),
       ...(filters.actorId ? { actorId: filters.actorId } : {}),
     };
-    const [items, total] = await Promise.all([
-      this.prisma.auditEvent.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-      }),
-      this.prisma.auditEvent.count({ where }),
-    ]);
-    // Resolve actor names for rows recorded before a name was known.
-    const missingIds = [
-      ...new Set(
-        items
-          .filter((i) => !i.actorName && i.actorId)
-          .map((i) => i.actorId as string),
-      ),
-    ];
-    const names = new Map<string, string>();
-    if (missingIds.length > 0) {
-      const users = await this.prisma.user.findMany({
-        where: { id: { in: missingIds } },
-        select: { id: true, fullName: true },
+    const { items, total, names } =
+      await this.prisma.withOrganization(organizationId, async (tx) => {
+        const [items, total] = await Promise.all([
+          tx.auditEvent.findMany({
+            where,
+            orderBy: { createdAt: 'desc' },
+            skip: (page - 1) * pageSize,
+            take: pageSize,
+          }),
+          tx.auditEvent.count({ where }),
+        ]);
+        // Resolve actor names for rows recorded before a name was known.
+        const missingIds = [
+          ...new Set(
+            items
+              .filter((i) => !i.actorName && i.actorId)
+              .map((i) => i.actorId as string),
+          ),
+        ];
+        const names = new Map<string, string>();
+        if (missingIds.length > 0) {
+          const users = await tx.user.findMany({
+            where: { id: { in: missingIds } },
+            select: { id: true, fullName: true },
+          });
+          for (const user of users) names.set(user.id, user.fullName);
+        }
+        return { items, total, names };
       });
-      for (const user of users) names.set(user.id, user.fullName);
-    }
     return {
       items: items.map((item) => ({
         id: item.id,

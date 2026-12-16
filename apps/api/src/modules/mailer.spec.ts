@@ -7,6 +7,7 @@ import {
   bareAddress,
   buildMessage,
   dotStuff,
+  ehloHostname,
   encodeHeader,
   smtpConfigFromEnv,
 } from './mailer';
@@ -90,6 +91,20 @@ describe('mailer config / message building', () => {
       'Bonjour\n.ligne',
     );
     expect(dotStuff('a\r\n.b\r\n..c')).toBe('a\r\n..b\r\n...c');
+    expect(message).toMatch(/Message-ID: <[^>]+@example\.com>/);
+  });
+
+  it('EHLO hostname prefers the public APP_BASE_URL host; SMTP_PASS is trimmed', () => {
+    expect(ehloHostname({})).toBe('nexora.local');
+    expect(
+      ehloHostname({ APP_BASE_URL: 'https://nexora-demo-omega.vercel.app' }),
+    ).toBe('nexora-demo-omega.vercel.app');
+    expect(ehloHostname({ APP_BASE_URL: 'http://localhost:3000' })).toBe(
+      'nexora.local',
+    );
+    process.env.SMTP_HOST = 'smtp-relay.brevo.com';
+    process.env.SMTP_PASS = '  brevo-key\n';
+    expect(smtpConfigFromEnv()?.pass).toBe('brevo-key');
   });
 
   it('unconfigured: resolves not_configured, dev log has link, prod log never does', async () => {

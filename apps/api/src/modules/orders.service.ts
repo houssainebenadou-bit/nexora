@@ -3,7 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AlertsService } from './alerts.service';
 import { AuditService } from './audit.service';
 import {
@@ -70,17 +70,25 @@ export class OrdersService {
   ) {}
 
   async list(organizationId: string, status?: 'CONFIRMED' | 'CANCELLED') {
-    const orders = await this.prisma.salesOrder.findMany({
-      where: { organizationId, ...(status ? { status } : {}) },
-      include: { items: true },
-      orderBy: { createdAt: 'desc' },
-      take: 200,
-    });
+    const orders = await this.prisma.withOrganization(
+      organizationId,
+      async (tx) =>
+        tx.salesOrder.findMany({
+          where: { organizationId, ...(status ? { status } : {}) },
+          include: { items: true },
+          orderBy: { createdAt: 'desc' },
+          take: 200,
+        }),
+    );
     return orders.map((o) => orderView(o as never));
   }
 
-  private async findByIdempotencyKey(organizationId: string, key: string) {
-    return this.prisma.salesOrder.findFirst({
+  private async findByIdempotencyKey(
+    tx: TenantTx,
+    organizationId: string,
+    key: string,
+  ) {
+    return tx.salesOrder.findFirst({
       where: { organizationId, idempotencyKey: key },
       include: { items: true },
     });
@@ -104,27 +112,28 @@ export class OrdersService {
     dto: CreateOrderDto,
     auth?: AuthContext,
   ) {
-    const existing = await this.findByIdempotencyKey(
-      organizationId,
-      dto.idempotencyKey,
-    );
-    if (existing) return { order: orderView(existing as never), replayed: true };
-
-    const merged = new Map<string, number>();
-    for (const item of dto.items) {
-      const quantity = (merged.get(item.productId) ?? 0) + item.quantity;
-      if (quantity > 1_000_000) {
-        throw new BadRequestException('Quantity is too large.');
-      }
-      merged.set(item.productId, quantity);
-    }
-    const lines = [...merged.entries()].map(([productId, quantity]) => ({
-      productId,
-      quantity,
-    }));
-
     try {
-      const order = await this.prisma.$transaction(async (tx) => {
+      const result = await this.prisma.withOrganization(organizationId, async (tx) => {
+        const existing = await this.findByIdempotencyKey(
+          tx,
+          organizationId,
+          dto.idempotencyKey,
+        );
+        if (existing) return { order: orderView(existing as never), replayed: true };
+
+        const merged = new Map<string, number>();
+        for (const item of dto.items) {
+          const quantity = (merged.get(item.productId) ?? 0) + item.quantity;
+          if (quantity > 1_000_000) {
+            throw new BadRequestException('Quantity is too large.');
+          }
+          merged.set(item.productId, quantity);
+        }
+        const lines = [...merged.entries()].map(([productId, quantity]) => ({
+          productId,
+          quantity,
+        }));
+
         const customer = await tx.customer.findFirst({
           where: { id: dto.customerId, organizationId },
         });
@@ -287,30 +296,31 @@ export class OrdersService {
           })),
         });
 
-        return created;
+        await this.audit.recordFor(auth, organizationId, 'order.create', 'sales_order', created.id, {
+          customerId: dto.customerId,
+          total: moneyString(created.total),
+          discountTotal: moneyString(
+            (created as { discountTotal?: unknown }).discountTotal ?? 0,
+          ),
+          discountLabel:
+            (created as { discountLabel?: string | null }).discountLabel ?? null,
+          promoCodeId:
+            (created as { promoCodeId?: string | null }).promoCodeId ?? null,
+          warehouseId: created.warehouseId ?? null,
+        }, tx);
+        return { order: orderView(created as never), replayed: false };
       });
-      await this.audit.recordFor(auth, organizationId, 'order.create', 'sales_order', order.id, {
-        customerId: dto.customerId,
-        total: moneyString(order.total),
-        discountTotal: moneyString(
-          (order as { discountTotal?: unknown }).discountTotal ?? 0,
-        ),
-        discountLabel:
-          (order as { discountLabel?: string | null }).discountLabel ?? null,
-        promoCodeId:
-          (order as { promoCodeId?: string | null }).promoCodeId ?? null,
-        warehouseId: order.warehouseId ?? null,
-      });
-      this.alerts.scheduleEvaluate(organizationId);
-      return { order: orderView(order as never), replayed: false };
+      if (!result.replayed) this.alerts.scheduleEvaluate(organizationId);
+      return result;
     } catch (error) {
       // Concurrent create with the same idempotency key won the race:
       // its transaction committed, ours rolled back (no double
       // decrement) — return the winner as a replay.
       if (isUniqueConstraintError(error)) {
-        const winner = await this.findByIdempotencyKey(
+        const winner = await this.prisma.withOrganization(
           organizationId,
-          dto.idempotencyKey,
+          (tx) =>
+            this.findByIdempotencyKey(tx, organizationId, dto.idempotencyKey),
         );
         if (winner) return { order: orderView(winner as never), replayed: true };
       }
@@ -325,7 +335,7 @@ export class OrdersService {
    * no-op that returns the order unchanged (HTTP 200) — safe to retry.
    */
   async cancel(organizationId: string, id: string, auth?: AuthContext) {
-    const { order, cancelled } = await this.prisma.$transaction(async (tx) => {
+    const { order, cancelled } = await this.prisma.withOrganization(organizationId, async (tx) => {
       const existing = await tx.salesOrder.findFirst({
         where: { id, organizationId },
         include: { items: true },
@@ -446,6 +456,15 @@ export class OrdersService {
         })),
       });
 
+      await this.audit.recordFor(
+        auth,
+        organizationId,
+        'order.cancel',
+        'sales_order',
+        id,
+        null,
+        tx,
+      );
       return {
         order: await tx.salesOrder.findFirstOrThrow({
           where: { id, organizationId },
@@ -454,10 +473,7 @@ export class OrdersService {
         cancelled: true,
       };
     });
-    if (cancelled) {
-      await this.audit.recordFor(auth, organizationId, 'order.cancel', 'sales_order', id);
-      this.alerts.scheduleEvaluate(organizationId);
-    }
+    if (cancelled) this.alerts.scheduleEvaluate(organizationId);
     return orderView(order as never);
   }
 }

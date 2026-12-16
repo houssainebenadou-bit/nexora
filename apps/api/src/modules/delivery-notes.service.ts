@@ -3,7 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AuditService } from './audit.service';
 import { AuthContext, isUniqueConstraintError } from './common';
 import {
@@ -56,16 +56,20 @@ export class DeliveryNotesService {
   ) {}
 
   async list(organizationId: string, status?: DeliveryNoteStatus) {
-    const notes = await this.prisma.deliveryNote.findMany({
-      where: { organizationId, ...(status ? { status } : {}) },
-      orderBy: { createdAt: 'desc' },
-      take: 200,
-    });
+    const notes = await this.prisma.withOrganization(
+      organizationId,
+      async (tx) =>
+        tx.deliveryNote.findMany({
+          where: { organizationId, ...(status ? { status } : {}) },
+          orderBy: { createdAt: 'desc' },
+          take: 200,
+        }),
+    );
     return notes.map((n) => deliveryNoteView(n as never));
   }
 
-  private async findInOrg(organizationId: string, id: string) {
-    const note = await this.prisma.deliveryNote.findFirst({
+  private async findInOrg(tx: TenantTx, organizationId: string, id: string) {
+    const note = await tx.deliveryNote.findFirst({
       where: { id, organizationId },
     });
     if (!note) throw new NotFoundException('Delivery note not found.');
@@ -73,7 +77,10 @@ export class DeliveryNotesService {
   }
 
   async get(organizationId: string, id: string) {
-    return deliveryNoteView((await this.findInOrg(organizationId, id)) as never);
+    const note = await this.prisma.withOrganization(organizationId, (tx) =>
+      this.findInOrg(tx, organizationId, id),
+    );
+    return deliveryNoteView(note as never);
   }
 
   async createForOrder(
@@ -104,7 +111,8 @@ export class DeliveryNotesService {
     orderId: string,
     dto: CreateDeliveryNoteDto,
   ) {
-    const { note, created } = await this.prisma.$transaction(
+    const { note, created } = await this.prisma.withOrganization(
+      auth.organizationId,
       async (tx) => {
         const order = await tx.salesOrder.findFirst({
           where: { id: orderId, organizationId: auth.organizationId },
@@ -210,86 +218,97 @@ export class DeliveryNotesService {
             createdById: auth.userId,
           },
         });
+        await this.audit.recordFor(
+          auth,
+          auth.organizationId,
+          'delivery_note.create',
+          'delivery_note',
+          createdNote.id,
+          { number: createdNote.number, orderId },
+          tx,
+        );
         return { note: createdNote, created: true };
       },
       { isolationLevel: 'Serializable' },
     );
-    if (created) {
-      await this.audit.recordFor(
-        auth,
-        auth.organizationId,
-        'delivery_note.create',
-        'delivery_note',
-        note.id,
-        { number: note.number, orderId },
-      );
-    }
     return { note: deliveryNoteView(note as never), created };
   }
 
   /** Mark delivered (MEMBER+). Idempotent when already DELIVERED. */
   async deliver(auth: AuthContext, id: string, dto: DeliverDeliveryNoteDto) {
-    const existing = await this.findInOrg(auth.organizationId, id);
-    if (existing.status === 'DELIVERED') {
-      return deliveryNoteView(existing as never);
-    }
-    if (existing.status === 'CANCELLED') {
-      throw new BadRequestException(
-        'A cancelled delivery note cannot be delivered.',
+    return this.prisma.withOrganization(auth.organizationId, async (tx) => {
+      const existing = await this.findInOrg(tx, auth.organizationId, id);
+      if (existing.status === 'DELIVERED') {
+        return deliveryNoteView(existing as never);
+      }
+      if (existing.status === 'CANCELLED') {
+        throw new BadRequestException(
+          'A cancelled delivery note cannot be delivered.',
+        );
+      }
+      const { count } = await tx.deliveryNote.updateMany({
+        where: { id, organizationId: auth.organizationId, status: 'PREPARED' },
+        data: {
+          status: 'DELIVERED',
+          deliveredAt: new Date(),
+          receivedBy: dto.receivedBy,
+        },
+      });
+      if (count === 0) {
+        return deliveryNoteView(
+          (await this.findInOrg(tx, auth.organizationId, id)) as never,
+        );
+      }
+      await this.audit.recordFor(
+        auth,
+        auth.organizationId,
+        'delivery_note.deliver',
+        'delivery_note',
+        id,
+        { number: existing.number, receivedBy: dto.receivedBy },
+        tx,
       );
-    }
-    const { count } = await this.prisma.deliveryNote.updateMany({
-      where: { id, organizationId: auth.organizationId, status: 'PREPARED' },
-      data: {
-        status: 'DELIVERED',
-        deliveredAt: new Date(),
-        receivedBy: dto.receivedBy,
-      },
-    });
-    if (count === 0) {
       return deliveryNoteView(
-        (await this.findInOrg(auth.organizationId, id)) as never,
+        (await this.findInOrg(tx, auth.organizationId, id)) as never,
       );
-    }
-    await this.audit.recordFor(
-      auth,
-      auth.organizationId,
-      'delivery_note.deliver',
-      'delivery_note',
-      id,
-      { number: existing.number, receivedBy: dto.receivedBy },
-    );
-    return this.get(auth.organizationId, id);
+    });
   }
 
   /** Cancel (ADMIN+). A delivered note is final. */
   async cancel(auth: AuthContext, id: string) {
-    const existing = await this.findInOrg(auth.organizationId, id);
-    if (existing.status === 'CANCELLED') {
-      return deliveryNoteView(existing as never);
-    }
-    if (existing.status === 'DELIVERED') {
-      throw new BadRequestException(
-        'A delivered delivery note cannot be cancelled.',
+    return this.prisma.withOrganization(auth.organizationId, async (tx) => {
+      const existing = await this.findInOrg(tx, auth.organizationId, id);
+      if (existing.status === 'CANCELLED') {
+        return deliveryNoteView(existing as never);
+      }
+      if (existing.status === 'DELIVERED') {
+        throw new BadRequestException(
+          'A delivered delivery note cannot be cancelled.',
+        );
+      }
+      await tx.deliveryNote.updateMany({
+        where: { id, organizationId: auth.organizationId, status: 'PREPARED' },
+        data: { status: 'CANCELLED' },
+      });
+      await this.audit.recordFor(
+        auth,
+        auth.organizationId,
+        'delivery_note.cancel',
+        'delivery_note',
+        id,
+        { number: existing.number },
+        tx,
       );
-    }
-    await this.prisma.deliveryNote.updateMany({
-      where: { id, organizationId: auth.organizationId, status: 'PREPARED' },
-      data: { status: 'CANCELLED' },
+      return deliveryNoteView(
+        (await this.findInOrg(tx, auth.organizationId, id)) as never,
+      );
     });
-    await this.audit.recordFor(
-      auth,
-      auth.organizationId,
-      'delivery_note.cancel',
-      'delivery_note',
-      id,
-      { number: existing.number },
-    );
-    return this.get(auth.organizationId, id);
   }
 
   async pdf(organizationId: string, id: string, locale: 'fr' | 'en' = 'fr') {
-    const note = await this.findInOrg(organizationId, id);
+    const note = await this.prisma.withOrganization(organizationId, (tx) =>
+      this.findInOrg(tx, organizationId, id),
+    );
     const buffer = await generateDeliveryNotePdf(
       {
         number: note.number,

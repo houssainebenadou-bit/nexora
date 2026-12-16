@@ -3,7 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AuditService } from './audit.service';
 import { AuthContext, moneyNumber, moneyString, roundMoney } from './common';
 import {
@@ -107,16 +107,16 @@ export class ExpensesService {
     private readonly audit: AuditService = new AuditService(prisma),
   ) {}
 
-  private async assertSupplierInOrg(organizationId: string, supplierId: string) {
-    const supplier = await this.prisma.supplier.findFirst({
+  private async assertSupplierInOrg(tx: TenantTx, organizationId: string, supplierId: string) {
+    const supplier = await tx.supplier.findFirst({
       where: { id: supplierId, organizationId },
       select: { id: true },
     });
     if (!supplier) throw new NotFoundException('Supplier not found.');
   }
 
-  private async findInOrg(organizationId: string, id: string) {
-    const expense = await this.prisma.expense.findFirst({
+  private async findInOrg(tx: TenantTx, organizationId: string, id: string) {
+    const expense = await tx.expense.findFirst({
       where: { id, organizationId },
       include: EXPENSE_INCLUDE,
     });
@@ -150,16 +150,19 @@ export class ExpensesService {
           }
         : {}),
     };
-    const [items, total] = await Promise.all([
-      this.prisma.expense.findMany({
-        where,
-        include: EXPENSE_INCLUDE,
-        orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-      }),
-      this.prisma.expense.count({ where }),
-    ]);
+    const [items, total] =
+      await this.prisma.withOrganization(organizationId, (tx) =>
+        Promise.all([
+          tx.expense.findMany({
+            where,
+            include: EXPENSE_INCLUDE,
+            orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
+            skip: (page - 1) * pageSize,
+            take: pageSize,
+          }),
+          tx.expense.count({ where }),
+        ]),
+      );
     return {
       items: items.map((e) => expenseView(e as never)),
       total,
@@ -169,74 +172,86 @@ export class ExpensesService {
   }
 
   async create(auth: AuthContext, dto: CreateExpenseDto) {
-    if (dto.supplierId) {
-      await this.assertSupplierInOrg(auth.organizationId, dto.supplierId);
-    }
-    const date = new Date(dto.date);
-    if (Number.isNaN(date.getTime())) {
-      throw new BadRequestException('date is not a valid date.');
-    }
-    const expense = await this.prisma.expense.create({
-      data: {
-        organizationId: auth.organizationId,
-        category: dto.category,
-        label: dto.label,
-        amount: dto.amount.toFixed(2),
-        date,
-        paymentMethod: dto.paymentMethod ?? 'CASH',
-        supplierId: dto.supplierId ?? null,
-        note: dto.note ?? null,
-        createdById: auth.userId,
-      },
-      include: EXPENSE_INCLUDE,
-    });
-    await this.audit.recordFor(auth, auth.organizationId, 'expense.create', 'expense', expense.id, {
-      category: dto.category,
-      amount: moneyString(expense.amount),
-    });
-    return expenseView(expense as never);
-  }
-
-  async update(auth: AuthContext, id: string, dto: UpdateExpenseDto) {
-    await this.findInOrg(auth.organizationId, id);
-    if (dto.supplierId) {
-      await this.assertSupplierInOrg(auth.organizationId, dto.supplierId);
-    }
-    const data: Record<string, unknown> = {};
-    if (dto.category !== undefined) data.category = dto.category;
-    if (dto.label !== undefined) data.label = dto.label;
-    if (dto.amount !== undefined) data.amount = dto.amount.toFixed(2);
-    if (dto.date !== undefined) {
+    return this.prisma.withOrganization(auth.organizationId, async (tx) => {
+      if (dto.supplierId) {
+        await this.assertSupplierInOrg(tx, auth.organizationId, dto.supplierId);
+      }
       const date = new Date(dto.date);
       if (Number.isNaN(date.getTime())) {
         throw new BadRequestException('date is not a valid date.');
       }
-      data.date = date;
-    }
-    if (dto.paymentMethod !== undefined) data.paymentMethod = dto.paymentMethod;
-    if (dto.supplierId !== undefined) data.supplierId = dto.supplierId;
-    if (dto.note !== undefined) data.note = dto.note;
-    const expense = await this.prisma.expense.update({
-      where: { id },
-      data,
-      include: EXPENSE_INCLUDE,
+      const expense = await tx.expense.create({
+        data: {
+          organizationId: auth.organizationId,
+          category: dto.category,
+          label: dto.label,
+          amount: dto.amount.toFixed(2),
+          date,
+          paymentMethod: dto.paymentMethod ?? 'CASH',
+          supplierId: dto.supplierId ?? null,
+          note: dto.note ?? null,
+          createdById: auth.userId,
+        },
+        include: EXPENSE_INCLUDE,
+      });
+      await this.audit.recordFor(auth, auth.organizationId, 'expense.create', 'expense', expense.id, {
+        category: dto.category,
+        amount: moneyString(expense.amount),
+      },
+        tx,
+      );
+      return expenseView(expense as never);
     });
-    await this.audit.recordFor(auth, auth.organizationId, 'expense.update', 'expense', id, {
-      fields: Object.keys(data),
+  }
+
+  async update(auth: AuthContext, id: string, dto: UpdateExpenseDto) {
+    return this.prisma.withOrganization(auth.organizationId, async (tx) => {
+      await this.findInOrg(tx, auth.organizationId, id);
+      if (dto.supplierId) {
+        await this.assertSupplierInOrg(tx, auth.organizationId, dto.supplierId);
+      }
+      const data: Record<string, unknown> = {};
+      if (dto.category !== undefined) data.category = dto.category;
+      if (dto.label !== undefined) data.label = dto.label;
+      if (dto.amount !== undefined) data.amount = dto.amount.toFixed(2);
+      if (dto.date !== undefined) {
+        const date = new Date(dto.date);
+        if (Number.isNaN(date.getTime())) {
+          throw new BadRequestException('date is not a valid date.');
+        }
+        data.date = date;
+      }
+      if (dto.paymentMethod !== undefined) data.paymentMethod = dto.paymentMethod;
+      if (dto.supplierId !== undefined) data.supplierId = dto.supplierId;
+      if (dto.note !== undefined) data.note = dto.note;
+      const expense = await tx.expense.update({
+        where: { id },
+        data,
+        include: EXPENSE_INCLUDE,
+      });
+      await this.audit.recordFor(auth, auth.organizationId, 'expense.update', 'expense', id, {
+        fields: Object.keys(data),
+      },
+        tx,
+      );
+      return expenseView(expense as never);
     });
-    return expenseView(expense as never);
   }
 
   async remove(auth: AuthContext, id: string) {
-    const existing = await this.findInOrg(auth.organizationId, id);
-    await this.prisma.expense.deleteMany({
-      where: { id, organizationId: auth.organizationId },
+    return this.prisma.withOrganization(auth.organizationId, async (tx) => {
+      const existing = await this.findInOrg(tx, auth.organizationId, id);
+      await tx.expense.deleteMany({
+        where: { id, organizationId: auth.organizationId },
+      });
+      await this.audit.recordFor(auth, auth.organizationId, 'expense.delete', 'expense', id, {
+        category: existing.category,
+        amount: moneyString(existing.amount),
+      },
+        tx,
+      );
+      return { ...expenseView(existing as never), deleted: true };
     });
-    await this.audit.recordFor(auth, auth.organizationId, 'expense.delete', 'expense', id, {
-      category: existing.category,
-      amount: moneyString(existing.amount),
-    });
-    return { ...expenseView(existing as never), deleted: true };
   }
 
   async treasurySummary(organizationId: string, query: TreasurySummaryDto) {
@@ -268,61 +283,64 @@ export class ExpensesService {
       return t >= from.getTime() && t <= to.getTime();
     };
 
-    const [invoices, orders, expenses, receipts, customerReturns] = await Promise.all([
-      this.prisma.invoice.findMany({
-        where: {
-          organizationId,
-          status: { not: 'CANCELLED' },
-          issuedAt: { lte: to },
-        },
-        select: {
-          orderId: true,
-          status: true,
-          issuedAt: true,
-          paidAt: true,
-          subtotalHt: true,
-          totalTtc: true,
-        },
-      }),
-      this.prisma.salesOrder.findMany({
-        where: {
-          organizationId,
-          status: 'CONFIRMED',
-          createdAt: { gte: from, lte: to },
-        },
-        include: {
-          items: { select: { quantity: true, costPrice: true, lineTotal: true } },
-        },
-      }),
-      this.prisma.expense.findMany({
-        where: { organizationId, date: { gte: from, lte: to } },
-        select: { category: true, amount: true, date: true },
-      }),
-      typeof this.prisma.purchaseReceipt?.findMany === 'function'
-        ? this.prisma.purchaseReceipt.findMany({
-            where: { organizationId, createdAt: { gte: from, lte: to } },
-            select: { total: true, createdAt: true },
-          })
-        : Promise.resolve([]),
-      typeof this.prisma.customerReturn?.findMany === 'function'
-        ? this.prisma.customerReturn.findMany({
+    const [invoices, orders, expenses, receipts, customerReturns] =
+      await this.prisma.withOrganization(organizationId, (tx) =>
+        Promise.all([
+          tx.invoice.findMany({
             where: {
               organizationId,
-              status: 'CONFIRMED',
-              confirmedAt: { lte: to },
+              status: { not: 'CANCELLED' },
+              issuedAt: { lte: to },
             },
             select: {
               orderId: true,
-              confirmedAt: true,
+              status: true,
+              issuedAt: true,
+              paidAt: true,
               subtotalHt: true,
               totalTtc: true,
-              items: {
-                select: { condition: true, quantity: true, costPrice: true },
-              },
             },
-          })
-        : Promise.resolve([]),
-    ]);
+          }),
+          tx.salesOrder.findMany({
+            where: {
+              organizationId,
+              status: 'CONFIRMED',
+              createdAt: { gte: from, lte: to },
+            },
+            include: {
+              items: { select: { quantity: true, costPrice: true, lineTotal: true } },
+            },
+          }),
+          tx.expense.findMany({
+            where: { organizationId, date: { gte: from, lte: to } },
+            select: { category: true, amount: true, date: true },
+          }),
+          typeof tx.purchaseReceipt?.findMany === 'function'
+            ? tx.purchaseReceipt.findMany({
+                where: { organizationId, createdAt: { gte: from, lte: to } },
+                select: { total: true, createdAt: true },
+              })
+            : Promise.resolve([]),
+          typeof tx.customerReturn?.findMany === 'function'
+            ? tx.customerReturn.findMany({
+                where: {
+                  organizationId,
+                  status: 'CONFIRMED',
+                  confirmedAt: { lte: to },
+                },
+                select: {
+                  orderId: true,
+                  confirmedAt: true,
+                  subtotalHt: true,
+                  totalTtc: true,
+                  items: {
+                    select: { condition: true, quantity: true, costPrice: true },
+                  },
+                },
+              })
+            : Promise.resolve([]),
+        ]),
+      );
 
     // Zero-filled UTC day buckets across the period.
     interface DayBucket {

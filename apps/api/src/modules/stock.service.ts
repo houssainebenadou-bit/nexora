@@ -43,7 +43,7 @@ export class StockService {
       );
     }
     const transferGroupId = randomUUID();
-    const result = await this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.withOrganization(organizationId, async (tx) => {
       const product = await tx.product.findFirst({
         where: { id: dto.productId, organizationId },
         select: { id: true, name: true, sku: true, archivedAt: true, trackLots: true },
@@ -117,6 +117,20 @@ export class StockService {
         ],
       });
 
+      await this.audit.recordFor(
+        auth,
+        organizationId,
+        'stock.transfer',
+        'product',
+        dto.productId,
+        {
+          fromWarehouseId: dto.fromWarehouseId,
+          toWarehouseId: dto.toWarehouseId,
+          quantity: dto.quantity,
+          transferGroupId,
+        },
+        tx,
+      );
       return {
         transferGroupId,
         productId: dto.productId,
@@ -129,21 +143,12 @@ export class StockService {
         toQuantity: await levelQuantity(tx, dto.productId, to.id),
       };
     });
-    await this.audit.recordFor(auth, organizationId, 'stock.transfer', 'product', dto.productId, {
-      fromWarehouseId: dto.fromWarehouseId,
-      toWarehouseId: dto.toWarehouseId,
-      quantity: dto.quantity,
-      transferGroupId,
-    });
     this.alerts.scheduleEvaluate(organizationId);
     return result;
   }
 
-  private async countLines(
-    db: DbClient,
-    organizationId: string,
-    dto: StockCountDto,
-  ) {
+  /** Pure input validation; runs before any transaction is opened. */
+  private assertNoDuplicateLines(dto: StockCountDto) {
     const seen = new Set<string>();
     for (const line of dto.lines) {
       if (seen.has(line.productId)) {
@@ -153,6 +158,13 @@ export class StockService {
       }
       seen.add(line.productId);
     }
+  }
+
+  private async countLines(
+    db: DbClient,
+    organizationId: string,
+    dto: StockCountDto,
+  ) {
     const warehouse = await resolveWarehouse(db, organizationId, dto.warehouseId);
     const products = await db.product.findMany({
       where: { organizationId, id: { in: dto.lines.map((l) => l.productId) } },
@@ -201,10 +213,10 @@ export class StockService {
   }
 
   async countPreview(organizationId: string, dto: StockCountDto) {
-    const { warehouse, lines } = await this.countLines(
-      this.prisma,
+    this.assertNoDuplicateLines(dto);
+    const { warehouse, lines } = await this.prisma.withOrganization(
       organizationId,
-      dto,
+      (tx) => this.countLines(tx, organizationId, dto),
     );
     return {
       warehouseId: warehouse.id,
@@ -219,7 +231,8 @@ export class StockService {
     dto: StockCountDto,
     auth?: AuthContext,
   ) {
-    const result = await this.prisma.$transaction(async (tx) => {
+    this.assertNoDuplicateLines(dto);
+    const result = await this.prisma.withOrganization(organizationId, async (tx) => {
       const { warehouse, lines } = await this.countLines(
         tx,
         organizationId,
@@ -305,17 +318,23 @@ export class StockService {
           },
         });
       }
+      const totalVariance = lines.reduce((sum, l) => sum + l.variance, 0);
+      await this.audit.recordFor(
+        auth,
+        organizationId,
+        'stock.count',
+        'warehouse',
+        dto.warehouseId,
+        { lines: dto.lines.length, totalVariance },
+        tx,
+      );
       return {
         warehouseId: warehouse.id,
         warehouseName: warehouse.name,
         lines: lines.map(({ archived: _a, trackLots: _t, ...line }) => line),
-        totalVariance: lines.reduce((sum, l) => sum + l.variance, 0),
+        totalVariance,
         applied: true,
       };
-    });
-    await this.audit.recordFor(auth, organizationId, 'stock.count', 'warehouse', dto.warehouseId, {
-      lines: dto.lines.length,
-      totalVariance: result.totalVariance,
     });
     this.alerts.scheduleEvaluate(organizationId);
     return result;

@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AlertsService } from './alerts.service';
 import { moneyNumber, roundMoney } from './common';
 import { orderView } from './orders.service';
@@ -18,10 +18,20 @@ export class DashboardService {
    * CONFIRMED customer returns (HT).
    * Money aggregates are numbers rounded to 2 decimals.
    */
-  async summary(organizationId: string) {
+  async summary(organizationId: string, tx?: TenantTx) {
+    // Callers already inside withOrganization (AI context gathering)
+    // pass their tx; nesting would deadlock on connection_limit=1.
+    return tx
+      ? this.summaryInner(organizationId, tx)
+      : this.prisma.withOrganization(organizationId, (scopedTx) =>
+          this.summaryInner(organizationId, scopedTx),
+        );
+  }
+
+  private async summaryInner(organizationId: string, tx: TenantTx) {
     // Refresh smart alerts first (idempotent, never throws) so the
     // unread count below reflects current data.
-    await this.alerts.evaluate(organizationId);
+    await this.alerts.evaluate(organizationId, new Date(), tx);
     const now = new Date();
     const start14 = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 13),
@@ -35,7 +45,7 @@ export class DashboardService {
       recentOrders,
       recentMovements,
     ] = await Promise.all([
-      this.prisma.product.findMany({
+      tx.product.findMany({
         where: { organizationId, archivedAt: null },
         include: {
           category: { select: { id: true, name: true } },
@@ -49,25 +59,25 @@ export class DashboardService {
         },
         orderBy: { createdAt: 'desc' },
       }),
-      this.prisma.customer.count({
+      tx.customer.count({
         where: { organizationId, archivedAt: null },
       }),
-      this.prisma.salesOrder.aggregate({
+      tx.salesOrder.aggregate({
         where: { organizationId, status: 'CONFIRMED' },
         _count: { _all: true },
         _sum: { total: true },
       }),
-      this.prisma.stockMovement.findMany({
+      tx.stockMovement.findMany({
         where: { organizationId, createdAt: { gte: start14 } },
         select: { quantity: true, createdAt: true },
       }),
-      this.prisma.salesOrder.findMany({
+      tx.salesOrder.findMany({
         where: { organizationId },
         include: { items: true },
         orderBy: { createdAt: 'desc' },
         take: 5,
       }),
-      this.prisma.stockMovement.findMany({
+      tx.stockMovement.findMany({
         where: { organizationId },
         include: {
           product: { select: { name: true } },
@@ -137,14 +147,14 @@ export class DashboardService {
       await Promise.all([
         safe(
           () =>
-            this.prisma.notification.count({
+            tx.notification.count({
               where: { organizationId, resolvedAt: null, readAt: null },
             }),
           0,
         ),
         safe(
           () =>
-            this.prisma.invoice.aggregate({
+            tx.invoice.aggregate({
               where: {
                 organizationId,
                 status: 'ISSUED',
@@ -157,14 +167,14 @@ export class DashboardService {
         ),
         safe(
           () =>
-            this.prisma.warehouse.count({
+            tx.warehouse.count({
               where: { organizationId, archivedAt: null },
             }),
           0,
         ),
         safe(
           () =>
-            this.prisma.salesOrder.findMany({
+            tx.salesOrder.findMany({
               where: {
                 organizationId,
                 status: 'CONFIRMED',
@@ -184,7 +194,7 @@ export class DashboardService {
         ),
         safe(
           () =>
-            this.prisma.customerReturn.findMany({
+            tx.customerReturn.findMany({
               where: {
                 organizationId,
                 status: 'CONFIRMED',
@@ -201,7 +211,7 @@ export class DashboardService {
         ),
         safe(
           () =>
-            this.prisma.customerReturn.aggregate({
+            tx.customerReturn.aggregate({
               where: { organizationId, status: 'CONFIRMED' },
               _sum: { subtotalHt: true },
             }),

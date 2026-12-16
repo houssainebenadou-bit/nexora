@@ -193,7 +193,7 @@ describe('CreatePromoDto', () => {
 
 function makePromos() {
   const rows: Record<string, unknown>[] = [];
-  const prisma = {
+  const prisma: any = {
     promoCode: {
       findMany: jest.fn(async ({ where }: never) =>
         rows.filter(
@@ -243,6 +243,9 @@ function makePromos() {
         return w.id === 'cu1' && w.organizationId === ORG ? { id: 'cu1' } : null;
       }),
     },
+    withOrganization: jest.fn(
+      async (_org: string, fn: (t: unknown) => unknown) => fn(prisma),
+    ),
   };
   const audit = fakeAudit();
   const service = new PromosService(prisma as never, audit as never);
@@ -251,7 +254,7 @@ function makePromos() {
 
 describe('PromosService CRUD', () => {
   it('creates, lists tenant-scoped, audits, and serialises money', async () => {
-    const { service, rows, audit } = makePromos();
+    const { service, prisma, rows, audit } = makePromos();
     const created = await service.create(
       ORG,
       {
@@ -285,6 +288,12 @@ describe('PromosService CRUD', () => {
       'promo_code',
       created.id,
       expect.objectContaining({ code: 'BIENVENUE10' }),
+      // Audit row is written inside the org-scoped transaction.
+      prisma,
+    );
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG,
+      expect.any(Function),
     );
   });
 
@@ -451,7 +460,8 @@ function makeOrders(promo: Record<string, unknown> | null = promoRow()) {
           (item, i) => ({ id: `item-${i}`, ...item }),
         ),
       })),
-      findFirst: jest.fn(),
+      findFirst: jest.fn().mockResolvedValue(null),
+      findMany: jest.fn().mockResolvedValue([]),
       findFirstOrThrow: jest.fn(),
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
@@ -472,12 +482,13 @@ function makeOrders(promo: Record<string, unknown> | null = promoRow()) {
       upsert: jest.fn().mockResolvedValue({}),
     },
   };
-  const prisma = {
-    salesOrder: {
-      findFirst: jest.fn().mockResolvedValue(null),
-      findMany: jest.fn().mockResolvedValue([]),
-    },
-    $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+  const prisma: any = {
+    // Shared delegate so prisma.* and tx.* assertions both record.
+    salesOrder: tx.salesOrder,
+    withOrganization: jest.fn(
+      async (_org: string, fn: (t: unknown) => unknown) =>
+        fn(Object.assign({}, prisma, tx)),
+    ),
   };
   const service = new OrdersService(
     prisma as never,
@@ -659,7 +670,14 @@ describe('OrdersService.create with discounts', () => {
     });
     expect(replayed).toBe(true);
     expect(order.total).toBe('953.97');
-    expect(prisma.$transaction).not.toHaveBeenCalled();
+    // Replay lookup is a tenant read inside the org-scoped
+    // transaction, but it must never claim a second promo use.
+    expect(prisma.withOrganization).toHaveBeenCalledTimes(1);
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG,
+      expect.any(Function),
+    );
+    expect(tx.salesOrder.create).not.toHaveBeenCalled();
     expect(tx.promoCode.updateMany).not.toHaveBeenCalled();
   });
 });
@@ -762,6 +780,8 @@ describe('InvoicesService with an order discount (hand-checked)', () => {
       },
       invoice: {
         findFirst: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockResolvedValue([]),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         create: jest.fn(async ({ data }: never) => ({
           id: 'inv-1',
           createdAt: new Date(),
@@ -781,9 +801,12 @@ describe('InvoicesService with an order discount (hand-checked)', () => {
       },
       invoiceCounter: { upsert: jest.fn().mockResolvedValue({ lastNumber: 1 }) },
     };
-    const prisma = {
-      invoice: { findMany: jest.fn(), findFirst: jest.fn(), updateMany: jest.fn() },
-      $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+    const prisma: any = {
+      invoice: tx.invoice,
+      withOrganization: jest.fn(
+        async (_org: string, fn: (t: unknown) => unknown) =>
+          fn(Object.assign({}, prisma, tx)),
+      ),
     };
     const service = new InvoicesService(
       prisma as never,
@@ -896,22 +919,26 @@ describe('CustomerReturnsService credits the discounted price', () => {
         findUnique: jest.fn().mockResolvedValue({ id: ORG, name: 'Alpha' }),
       },
       customerReturn: {
-        findMany: jest.fn().mockResolvedValue(
-          priorReturnedQty > 0
-            ? [
-                {
-                  id: 'ret-0',
-                  items: [
-                    {
-                      orderItemId: 'i1',
-                      quantity: priorReturnedQty,
-                      condition: 'RESELLABLE',
-                      lotAllocations: null,
-                    },
-                  ],
-                },
-              ]
-            : [],
+        findMany: jest.fn(async (args: { select?: unknown } = {}) =>
+          // withCredit's batched credit read (select) vs the
+          // prior-returns read inside create (include items).
+          args.select
+            ? []
+            : priorReturnedQty > 0
+              ? [
+                  {
+                    id: 'ret-0',
+                    items: [
+                      {
+                        orderItemId: 'i1',
+                        quantity: priorReturnedQty,
+                        condition: 'RESELLABLE',
+                        lotAllocations: null,
+                      },
+                    ],
+                  },
+                ]
+              : [],
         ),
         create: jest.fn(async ({ data }: never) => ({
           id: 'ret-1',
@@ -935,7 +962,10 @@ describe('CustomerReturnsService credits the discounted price', () => {
         create: jest.fn(),
         update: jest.fn(),
       },
-      invoice: { findFirst: jest.fn().mockResolvedValue(null) },
+      invoice: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockResolvedValue([]),
+      },
       product: {
         findMany: jest.fn().mockResolvedValue([
           { id: 'p1', taxRate: 20, trackLots: false },
@@ -951,10 +981,15 @@ describe('CustomerReturnsService credits the discounted price', () => {
       },
       stockMovement: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
     };
-    const prisma = {
-      invoice: { findMany: jest.fn().mockResolvedValue([]) },
-      customerReturn: { findMany: jest.fn().mockResolvedValue([]) },
-      $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+    const prisma: any = {
+      // Shared delegates so in-tx and post-commit (withCredit) reads
+      // hit the same mocks.
+      invoice: tx.invoice,
+      customerReturn: tx.customerReturn,
+      withOrganization: jest.fn(
+        async (_org: string, fn: (t: unknown) => unknown) =>
+          fn(Object.assign({}, prisma, tx)),
+      ),
     };
     const service = new CustomerReturnsService(
       prisma as never,
@@ -1009,7 +1044,7 @@ describe('CustomerReturnsService credits the discounted price', () => {
 
 describe('CustomersService discountPercent', () => {
   function makeCustomers() {
-    const prisma = {
+    const prisma: any = {
       customer: {
         create: jest.fn(async ({ data }: never) => ({
           id: 'cu-new',
@@ -1035,6 +1070,9 @@ describe('CustomersService discountPercent', () => {
       salesOrder: {
         groupBy: jest.fn().mockResolvedValue([]),
       },
+      withOrganization: jest.fn(
+        async (_org: string, fn: (t: unknown) => unknown) => fn(prisma),
+      ),
     };
     const service = new CustomersService(prisma as never, fakeAudit() as never);
     return { service, prisma };

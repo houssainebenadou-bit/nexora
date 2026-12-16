@@ -13,7 +13,7 @@ Gemini-powered AI copilot that answers from your own operational data.
 It runs as a Docker Compose stack (PostgreSQL + NestJS API + Next.js web +
 FastAPI AI service) and is MIT-licensed.
 
-**Version:** 0.6.2
+**Version:** 0.6.4
 
 **Live demo:** https://nexora-demo-omega.vercel.app — fictional demo data,
 use the demo-account fill button on the login screen. Free-tier hosting,

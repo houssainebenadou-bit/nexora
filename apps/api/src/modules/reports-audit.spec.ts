@@ -10,12 +10,21 @@ import { ReportsService } from './reports.service';
 
 const ORG_ID = 'org-1';
 
+/** Fake PrismaService.withOrganization: runs fn with the fake itself
+ *  as the tx client, so delegate assertions keep working. */
+const scoped = <T extends object>(prisma: T) =>
+  Object.assign(prisma, {
+    withOrganization: jest.fn(
+      async (_org: string, fn: (tx: T) => Promise<unknown>) => fn(prisma),
+    ),
+  });
+
 describe('ReportsService.margin', () => {
   function make() {
-    const prisma = {
+    const prisma = scoped({
       salesOrder: { findMany: jest.fn() },
       customerReturn: { findMany: jest.fn().mockResolvedValue([]) },
-    };
+    });
     return { service: new ReportsService(prisma as never), prisma };
   }
 
@@ -113,6 +122,11 @@ describe('ReportsService.margin', () => {
       margin: 80,
     });
     expect(report.byDay[0]).toMatchObject({ revenue: 0, margin: 0 });
+    // Reads run inside the org-scoped transaction.
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+    );
     // Tenant + confirmed + period scoping.
     expect(prisma.salesOrder.findMany.mock.calls[0][0].where).toMatchObject({
       organizationId: ORG_ID,
@@ -235,7 +249,7 @@ describe('ReportsService.margin', () => {
 
 describe('AuditService', () => {
   function make() {
-    const prisma = {
+    const prisma = scoped({
       auditEvent: {
         create: jest.fn().mockResolvedValue({}),
         findMany: jest.fn(),
@@ -245,7 +259,7 @@ describe('AuditService', () => {
         findUnique: jest.fn().mockResolvedValue({ fullName: 'Sara Benali' }),
         findMany: jest.fn().mockResolvedValue([]),
       },
-    };
+    });
     return { service: new AuditService(prisma as never), prisma };
   }
 
@@ -316,6 +330,10 @@ describe('AuditService', () => {
     expect(result.total).toBe(51);
     expect(result.page).toBe(2);
     expect(result.items[0].actorName).toBe('Sara Benali');
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+    );
     expect(prisma.auditEvent.findMany.mock.calls[0][0]).toMatchObject({
       where: { organizationId: ORG_ID, action: 'invoice.issue' },
       skip: 50,

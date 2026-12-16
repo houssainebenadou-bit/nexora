@@ -19,6 +19,49 @@ import { StockService } from './stock.service';
 import { validateImportRow } from './products.dto';
 
 const ORG = 'org-1';
+/**
+ * RLS fake for PrismaService.withOrganization: runs the callback
+ * with a client merging the prisma fake and the tx fake delegate by
+ * delegate. When both fakes define the same method, the call goes
+ * to whichever mock the test configured (tx wins when both are
+ * configured), so existing assertions on prisma.* / tx.* keep
+ * recording the calls they always did. Without a tx fake the
+ * callback receives the prisma fake itself.
+ */
+function withOrganizationFake(getPrisma: () => any, tx?: any) {
+  return jest.fn(
+    async (_organizationId: string, fn: (t: any) => unknown) => {
+      const prisma = getPrisma();
+      if (!tx) return fn(prisma);
+      const merged: Record<string, any> = { ...prisma };
+      for (const [key, delegate] of Object.entries<any>(tx)) {
+        const base = prisma[key] ?? {};
+        const combined: Record<string, any> = { ...base, ...delegate };
+        for (const [method, txFn] of Object.entries<any>(delegate)) {
+          const prismaFn = base[method];
+          if (
+            typeof txFn === 'function' &&
+            typeof prismaFn === 'function' &&
+            txFn !== prismaFn
+          ) {
+            combined[method] = jest.fn((...args: any[]) => {
+              const txConfigured =
+                txFn.getMockImplementation?.() !== undefined;
+              const prismaConfigured =
+                prismaFn.getMockImplementation?.() !== undefined;
+              const target =
+                txConfigured || !prismaConfigured ? txFn : prismaFn;
+              return target(...args);
+            });
+          }
+        }
+        merged[key] = combined;
+      }
+      return fn(merged);
+    },
+  );
+}
+
 const DAY = 86_400_000;
 const daysFromNow = (n: number) => {
   const now = new Date();
@@ -287,6 +330,7 @@ describe('orders with lots', () => {
     const prisma = {
       salesOrder: { findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]) },
       $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+      withOrganization: withOrganizationFake(() => prisma, tx),
     };
     return { service: new OrdersService(prisma as never), tx };
   }
@@ -392,6 +436,7 @@ describe('stock transfer / count with lots', () => {
     };
     const prisma = {
       $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+      withOrganization: withOrganizationFake(() => prisma, tx),
     };
     return { service: new StockService(prisma as never), tx };
   }
@@ -486,6 +531,7 @@ describe('purchase receiving + product paths with lots', () => {
     };
     const prisma = {
       $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+      withOrganization: withOrganizationFake(() => prisma, tx),
     };
     const service = new PurchasesService(prisma as never);
     await service.receive(
@@ -531,6 +577,7 @@ describe('purchase receiving + product paths with lots', () => {
     };
     const prisma = {
       $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+      withOrganization: withOrganizationFake(() => prisma, tx),
     };
     const service = new ProductsService(prisma as never);
     await expect(
@@ -572,6 +619,7 @@ describe('purchase receiving + product paths with lots', () => {
       },
       category: { findFirst: jest.fn() },
       $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+      withOrganization: withOrganizationFake(() => prisma, tx),
     };
     const service = new ProductsService(prisma as never);
     const enabled = await service.update(ORG, 'p1', { trackLots: true });
@@ -612,9 +660,14 @@ describe('purchase receiving + product paths with lots', () => {
           lot.rows.map((r) => ({ ...r, warehouse: { name: 'Main warehouse' } })),
         ),
       },
+      withOrganization: withOrganizationFake(() => prisma),
     };
     const service = new ProductsService(prisma as never);
     const lots = await service.listLots(ORG, 'p1');
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG,
+      expect.any(Function),
+    );
     expect(lots.map((l) => l.lotNumber)).toEqual(['OLD', 'A', 'B']);
     expect(lots[0]).toMatchObject({ expired: true, warehouseName: 'Main warehouse' });
     expect(lots[1]).toMatchObject({ expiringSoon: true, daysUntilExpiry: 10 });

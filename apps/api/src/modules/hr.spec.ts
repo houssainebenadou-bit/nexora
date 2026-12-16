@@ -259,8 +259,11 @@ function make() {
     auditEvent: { create: jest.fn().mockResolvedValue({}) },
     user: { findUnique: jest.fn().mockResolvedValue({ fullName: 'Admin' }) },
   };
-  (prisma as Record<string, unknown>).$transaction = jest.fn(
-    async (cb: (tx: never) => Promise<unknown>) => cb(prisma as never),
+  // Fake withOrganization: the fake itself is the tx client, so
+  // delegate + audit assertions keep working inside the wrap.
+  (prisma as Record<string, unknown>).withOrganization = jest.fn(
+    async (_org: string, cb: (tx: never) => Promise<unknown>) =>
+      cb(prisma as never),
   );
   const auditActions = () =>
     prisma.auditEvent.create.mock.calls.map(
@@ -446,6 +449,14 @@ describe('payroll runs', () => {
     });
     expect(slips[1]).toMatchObject({ cnss: '268.80', net: '15508.40' });
     expect(auditActions()).toContain('payroll.create');
+    // Payroll runs in one org-scoped transaction (the former
+    // $transaction), with the long-path timeout.
+    expect(
+      (prisma as unknown as { withOrganization: jest.Mock })
+        .withOrganization,
+    ).toHaveBeenCalledWith('org-1', expect.any(Function), {
+      timeout: 55_000,
+    });
   });
 
   it('dedupes ABSENT marks inside approved unpaid leave', async () => {

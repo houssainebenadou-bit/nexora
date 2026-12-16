@@ -3,7 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AuditService } from './audit.service';
 import { AuthContext, moneyNumber, moneyString } from './common';
 import {
@@ -31,11 +31,12 @@ export class CustomersService {
 
   /** Attach orderCount / totalSpent (CONFIRMED orders only). */
   private async withStats<T extends { id: string }>(
+    tx: TenantTx,
     organizationId: string,
     customers: T[],
   ) {
     if (customers.length === 0) return [];
-    const grouped = await this.prisma.salesOrder.groupBy({
+    const grouped = await tx.salesOrder.groupBy({
       by: ['customerId'],
       where: {
         organizationId,
@@ -64,23 +65,25 @@ export class CustomersService {
 
   async list(organizationId: string, search?: string, includeArchived = false) {
     const term = search?.trim();
-    const customers = await this.prisma.customer.findMany({
-      where: {
-        organizationId,
-        ...(includeArchived ? {} : { archivedAt: null }),
-        ...(term
-          ? {
-              OR: [
-                { name: { contains: term, mode: 'insensitive' as const } },
-                { email: { contains: term, mode: 'insensitive' as const } },
-                { phone: { contains: term, mode: 'insensitive' as const } },
-              ],
-            }
-          : {}),
-      },
-      orderBy: { createdAt: 'desc' },
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const customers = await tx.customer.findMany({
+        where: {
+          organizationId,
+          ...(includeArchived ? {} : { archivedAt: null }),
+          ...(term
+            ? {
+                OR: [
+                  { name: { contains: term, mode: 'insensitive' as const } },
+                  { email: { contains: term, mode: 'insensitive' as const } },
+                  { phone: { contains: term, mode: 'insensitive' as const } },
+                ],
+              }
+            : {}),
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      return this.withStats(tx, organizationId, customers);
     });
-    return this.withStats(organizationId, customers);
   }
 
   async create(organizationId: string, dto: CreateCustomerDto, auth?: AuthContext) {
@@ -97,35 +100,45 @@ export class CustomersService {
         `Your role (${auth.role}) does not allow setting a customer discount.`,
       );
     }
-    const customer = await this.prisma.customer.create({
-      data: {
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const customer = await tx.customer.create({
+        data: {
+          organizationId,
+          name: dto.name,
+          email: dto.email ?? null,
+          phone: dto.phone ?? null,
+          address: dto.address ?? null,
+          notes: normalizeNotes(dto.notes),
+          discountPercent: moneyString(dto.discountPercent ?? 0),
+        },
+      });
+      await this.audit.recordFor(
+        auth,
         organizationId,
-        name: dto.name,
-        email: dto.email ?? null,
-        phone: dto.phone ?? null,
-        address: dto.address ?? null,
-        notes: normalizeNotes(dto.notes),
-        discountPercent: moneyString(dto.discountPercent ?? 0),
-      },
+        'customer.create',
+        'customer',
+        customer.id,
+        {
+          name: customer.name,
+          discountPercent: moneyString(
+            (customer as { discountPercent?: unknown }).discountPercent ?? 0,
+          ),
+        },
+        tx,
+      );
+      return {
+        ...customer,
+        discountPercent: moneyString(
+          (customer as { discountPercent?: unknown }).discountPercent ?? 0,
+        ),
+        orderCount: 0,
+        totalSpent: 0,
+      };
     });
-    await this.audit.recordFor(auth, organizationId, 'customer.create', 'customer', customer.id, {
-      name: customer.name,
-      discountPercent: moneyString(
-        (customer as { discountPercent?: unknown }).discountPercent ?? 0,
-      ),
-    });
-    return {
-      ...customer,
-      discountPercent: moneyString(
-        (customer as { discountPercent?: unknown }).discountPercent ?? 0,
-      ),
-      orderCount: 0,
-      totalSpent: 0,
-    };
   }
 
-  private async findInOrg(organizationId: string, id: string) {
-    const customer = await this.prisma.customer.findFirst({
+  private async findInOrg(tx: TenantTx, organizationId: string, id: string) {
+    const customer = await tx.customer.findFirst({
       where: { id, organizationId },
     });
     if (!customer) throw new NotFoundException('Customer not found.');
@@ -133,7 +146,6 @@ export class CustomersService {
   }
 
   async update(organizationId: string, id: string, dto: UpdateCustomerDto, auth?: AuthContext) {
-    await this.findInOrg(organizationId, id);
     const data: Record<string, unknown> = {};
     if (dto.name !== undefined) data.name = dto.name;
     if (dto.email !== undefined) data.email = dto.email;
@@ -143,15 +155,24 @@ export class CustomersService {
     if (dto.discountPercent !== undefined) {
       data.discountPercent = moneyString(dto.discountPercent);
     }
-    const customer = await this.prisma.customer.update({
-      where: { id },
-      data,
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      await this.findInOrg(tx, organizationId, id);
+      const customer = await tx.customer.update({
+        where: { id },
+        data,
+      });
+      await this.audit.recordFor(
+        auth,
+        organizationId,
+        'customer.update',
+        'customer',
+        id,
+        { fields: Object.keys(data) },
+        tx,
+      );
+      const [withStats] = await this.withStats(tx, organizationId, [customer]);
+      return withStats;
     });
-    await this.audit.recordFor(auth, organizationId, 'customer.update', 'customer', id, {
-      fields: Object.keys(data),
-    });
-    const [withStats] = await this.withStats(organizationId, [customer]);
-    return withStats;
   }
 
   /**
@@ -165,25 +186,28 @@ export class CustomersService {
     dto: UpdateCustomerNotesDto,
     auth?: AuthContext,
   ) {
-    await this.findInOrg(organizationId, id);
     const notes = normalizeNotes(dto.notes);
-    const customer = await this.prisma.customer.update({
-      where: { id },
-      data: { notes },
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      await this.findInOrg(tx, organizationId, id);
+      const customer = await tx.customer.update({
+        where: { id },
+        data: { notes },
+      });
+      await this.audit.recordFor(
+        auth,
+        organizationId,
+        'customer.notes_update',
+        'customer',
+        id,
+        { notesLength: notes?.length ?? 0 },
+        tx,
+      );
+      return {
+        id: customer.id,
+        notes: customer.notes ?? null,
+        updatedAt: customer.updatedAt,
+      };
     });
-    await this.audit.recordFor(
-      auth,
-      organizationId,
-      'customer.notes_update',
-      'customer',
-      id,
-      { notesLength: notes?.length ?? 0 },
-    );
-    return {
-      id: customer.id,
-      notes: customer.notes ?? null,
-      updatedAt: customer.updatedAt,
-    };
   }
 
   /**
@@ -218,44 +242,50 @@ export class CustomersService {
    * language-neutral data for the frontend to localise.
    */
   async get360(organizationId: string, id: string) {
-    const customer = await this.findInOrg(organizationId, id);
-    const [orders, invoices, returns] = await Promise.all([
-      this.prisma.salesOrder.findMany({
-        where: { organizationId, customerId: id },
-        include: {
-          items: {
-            select: {
-              id: true,
-              productId: true,
-              quantity: true,
-              lineTotal: true,
+    // Fetch inside the scoped transaction; the (pure) aggregation
+    // below runs after it closes so the transaction stays short.
+    const { customer, orders, invoices, returns, products } =
+      await this.prisma.withOrganization(organizationId, async (tx) => {
+        const customer = await this.findInOrg(tx, organizationId, id);
+        const [orders, invoices, returns] = await Promise.all([
+          tx.salesOrder.findMany({
+            where: { organizationId, customerId: id },
+            include: {
+              items: {
+                select: {
+                  id: true,
+                  productId: true,
+                  quantity: true,
+                  lineTotal: true,
+                },
+              },
             },
-          },
-        },
-        orderBy: { createdAt: 'desc' },
-      }),
-      this.prisma.invoice.findMany({
-        where: { organizationId, order: { customerId: id } },
-        orderBy: { issuedAt: 'desc' },
-      }),
-      this.prisma.customerReturn.findMany({
-        where: { organizationId, customerId: id },
-        include: {
-          invoice: { select: { id: true, number: true, status: true } },
-        },
-        orderBy: [{ confirmedAt: 'desc' }, { createdAt: 'desc' }],
-      }),
-    ]);
-    const productIds = [
-      ...new Set(orders.flatMap((o) => o.items.map((i) => i.productId))),
-    ];
-    const products =
-      productIds.length > 0
-        ? await this.prisma.product.findMany({
-            where: { organizationId, id: { in: productIds } },
-            select: { id: true, taxRate: true },
-          })
-        : [];
+            orderBy: { createdAt: 'desc' },
+          }),
+          tx.invoice.findMany({
+            where: { organizationId, order: { customerId: id } },
+            orderBy: { issuedAt: 'desc' },
+          }),
+          tx.customerReturn.findMany({
+            where: { organizationId, customerId: id },
+            include: {
+              invoice: { select: { id: true, number: true, status: true } },
+            },
+            orderBy: [{ confirmedAt: 'desc' }, { createdAt: 'desc' }],
+          }),
+        ]);
+        const productIds = [
+          ...new Set(orders.flatMap((o) => o.items.map((i) => i.productId))),
+        ];
+        const products =
+          productIds.length > 0
+            ? await tx.product.findMany({
+                where: { organizationId, id: { in: productIds } },
+                select: { id: true, taxRate: true },
+              })
+            : [];
+        return { customer, orders, invoices, returns, products };
+      });
     const taxRateByProduct = new Map(
       products.map((p) => [p.id, p.taxRate ?? 20]),
     );
@@ -555,32 +585,52 @@ export class CustomersService {
 
   /** Soft-archive: order history keeps its customerName snapshot. */
   async archive(organizationId: string, id: string, auth?: AuthContext) {
-    const existing = await this.findInOrg(organizationId, id);
-    const customer = existing.archivedAt
-      ? existing
-      : await this.prisma.customer.update({
-          where: { id },
-          data: { archivedAt: new Date() },
-        });
-    if (!existing.archivedAt) {
-      await this.audit.recordFor(auth, organizationId, 'customer.archive', 'customer', id);
-    }
-    const [withStats] = await this.withStats(organizationId, [customer]);
-    return withStats;
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const existing = await this.findInOrg(tx, organizationId, id);
+      const customer = existing.archivedAt
+        ? existing
+        : await tx.customer.update({
+            where: { id },
+            data: { archivedAt: new Date() },
+          });
+      if (!existing.archivedAt) {
+        await this.audit.recordFor(
+          auth,
+          organizationId,
+          'customer.archive',
+          'customer',
+          id,
+          null,
+          tx,
+        );
+      }
+      const [withStats] = await this.withStats(tx, organizationId, [customer]);
+      return withStats;
+    });
   }
 
   async restore(organizationId: string, id: string, auth?: AuthContext) {
-    const existing = await this.findInOrg(organizationId, id);
-    const customer = existing.archivedAt
-      ? await this.prisma.customer.update({
-          where: { id },
-          data: { archivedAt: null },
-        })
-      : existing;
-    if (existing.archivedAt) {
-      await this.audit.recordFor(auth, organizationId, 'customer.restore', 'customer', id);
-    }
-    const [withStats] = await this.withStats(organizationId, [customer]);
-    return withStats;
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const existing = await this.findInOrg(tx, organizationId, id);
+      const customer = existing.archivedAt
+        ? await tx.customer.update({
+            where: { id },
+            data: { archivedAt: null },
+          })
+        : existing;
+      if (existing.archivedAt) {
+        await this.audit.recordFor(
+          auth,
+          organizationId,
+          'customer.restore',
+          'customer',
+          id,
+          null,
+          tx,
+        );
+      }
+      const [withStats] = await this.withStats(tx, organizationId, [customer]);
+      return withStats;
+    });
   }
 }

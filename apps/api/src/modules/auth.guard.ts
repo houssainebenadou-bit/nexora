@@ -50,10 +50,18 @@ export class AuthGuard implements CanActivate {
       throw new UnauthorizedException('Authentication required.');
     }
 
-    const membership = await this.prisma.membership.findFirst({
-      where: { userId: claims.sub, organizationId: claims.orgId },
-      select: { role: true },
-    });
+    // Membership is an RLS tenant table: scope the lookup with the
+    // claimed org so it stays policy-valid once the runtime role is
+    // non-owner and the permissive-unset branch is removed. A forged
+    // org claim simply finds no membership row under that GUC.
+    const membership = await this.prisma.withOrganization(
+      claims.orgId,
+      (tx) =>
+        tx.membership.findFirst({
+          where: { userId: claims.sub, organizationId: claims.orgId },
+          select: { role: true },
+        }),
+    );
     if (!membership) {
       throw new UnauthorizedException('Authentication required.');
     }

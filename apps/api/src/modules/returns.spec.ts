@@ -262,15 +262,17 @@ function make() {
     customerReturnCounter: {
       upsert: jest.fn(async () => ({ lastNumber: ++state.counter })),
     },
-    $transaction: jest.fn(async (fn: (tx: Row) => unknown) => {
-      const snapshot = structuredClone(state);
-      try {
-        return await fn(prisma);
-      } catch (error) {
-        state = snapshot;
-        throw error;
-      }
-    }),
+    withOrganization: jest.fn(
+      async (_org: string, fn: (tx: Row) => unknown) => {
+        const snapshot = structuredClone(state);
+        try {
+          return await fn(prisma);
+        } catch (error) {
+          state = snapshot;
+          throw error;
+        }
+      },
+    ),
   };
 
   const audit = { recordFor: jest.fn().mockResolvedValue(undefined) };
@@ -357,6 +359,8 @@ describe('CustomerReturnsService.create', () => {
       'customer_return',
       ret.id,
       expect.objectContaining({ number: ret.number }),
+      // Audit row is written inside the org-scoped transaction.
+      ctx.prisma,
     );
   });
 
@@ -471,6 +475,21 @@ describe('CustomerReturnsService.create', () => {
     const list = await ctx.service.list('org-1', { status: 'CONFIRMED' });
     expect(list).toHaveLength(1);
     expect(list[0].credit?.remainingBalanceTtc).toBe('4042.97');
+  });
+});
+
+describe('CustomerReturnsService RLS scoping', () => {
+  it('creates inside withOrganization with Serializable isolation', async () => {
+    const ctx = make();
+    await ctx.service.create(member, {
+      orderId: 'order-1',
+      items: [{ orderItemId: 'i2', quantity: 1 }],
+    });
+    expect(ctx.prisma.withOrganization).toHaveBeenCalledWith(
+      'org-1',
+      expect.any(Function),
+      { isolationLevel: 'Serializable' },
+    );
   });
 });
 
@@ -590,6 +609,7 @@ describe('CustomerReturnsService.cancel', () => {
       'customer_return',
       ret.id,
       expect.objectContaining({ number: ret.number }),
+      ctx.prisma,
     );
   });
 
@@ -721,6 +741,11 @@ describe('returns in margin + treasury', () => {
         ]),
       },
     };
+    Object.assign(prisma, {
+      withOrganization: jest.fn(
+        async (_org: string, fn: (t: unknown) => unknown) => fn(prisma),
+      ),
+    });
     const service = new ReportsService(prisma as never);
     const report = await service.margin('org-1', {
       from: '2026-12-09T00:00:00Z',
@@ -781,6 +806,11 @@ describe('returns in margin + treasury', () => {
         },
       ]) },
     };
+    Object.assign(prisma, {
+      withOrganization: jest.fn(
+        async (_org: string, fn: (t: unknown) => unknown) => fn(prisma),
+      ),
+    });
     const service = new ExpensesService(prisma as never);
     const summary = await service.treasurySummary('org-1', {
       from: '2026-12-01T00:00:00.000Z',
@@ -918,9 +948,13 @@ describe('returns in backup', () => {
       id: 'org-imported',
       ...data,
     }));
-    const prisma = {
+    const prisma: any = {
       organization: { findUnique: jest.fn().mockResolvedValue(null) },
       $transaction: jest.fn(async (fn: (t: Row) => unknown) => fn(tx)),
+      withOrganization: jest.fn(
+        async (_org: string, fn: (t: unknown) => unknown) =>
+          fn(Object.assign({}, prisma, tx)),
+      ),
     };
     const service = new BackupService(prisma as never, {
       recordFor: jest.fn().mockResolvedValue(undefined),
@@ -944,8 +978,10 @@ describe('returns in backup', () => {
     expect(item.returnId).toBe(ret.id);
     expect(item.orderItemId).toBe(orderItem.id);
     expect(item.productId).toBe(product.id);
+    // Counter is rebuilt under the imported organization's id
+    // (whatever id the import minted for it).
     expect(tx.customerReturnCounter.create).toHaveBeenCalledWith({
-      data: { organizationId: 'org-imported', year: 2026, lastNumber: 4 },
+      data: { organizationId: ret.organizationId, year: 2026, lastNumber: 4 },
     });
   });
 
@@ -995,6 +1031,9 @@ describe('returns in backup', () => {
       notification: { findMany: empty },
       auditEvent: { findMany: empty },
     };
+    prisma.withOrganization = jest.fn(
+      async (_org: string, fn: (t: unknown) => unknown) => fn(prisma),
+    );
     const service = new BackupService(prisma as never, {
       recordFor: jest.fn().mockResolvedValue(undefined),
     } as never);
@@ -1029,8 +1068,11 @@ describe('order cancel vs returns', () => {
         findFirst: jest.fn().mockResolvedValue({ number: `RET-${YEAR}-0001` }),
       },
     };
-    const prisma = {
-      $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+    const prisma: any = {
+      withOrganization: jest.fn(
+        async (_org: string, fn: (t: unknown) => unknown) =>
+          fn(Object.assign({}, prisma, tx)),
+      ),
     };
     const service = new OrdersService(prisma as never);
     await expect(service.cancel('org-1', 'order-1')).rejects.toThrow(

@@ -23,7 +23,7 @@ function makeGuard(options: {
       return undefined;
     }),
   };
-  const prisma = {
+  const prisma: Record<string, unknown> = {
     membership: {
       findFirst: jest
         .fn()
@@ -34,6 +34,9 @@ function makeGuard(options: {
         ),
     },
   };
+  prisma.withOrganization = jest.fn(
+    async (_org: string, fn: (t: unknown) => unknown) => fn(prisma),
+  );
   const guard = new AuthGuard(reflector as never, prisma as never);
   return { guard, prisma };
 }
@@ -78,7 +81,7 @@ describe('AuthGuard', () => {
     await expect(
       guard.canActivate(contextWith(tokenFor('OWNER')).context),
     ).rejects.toBeInstanceOf(UnauthorizedException);
-    expect(prisma.membership.findFirst).toHaveBeenCalledWith({
+    expect((prisma as any).membership.findFirst).toHaveBeenCalledWith({
       where: { userId: 'user-1', organizationId: 'org-1' },
       select: { role: true },
     });

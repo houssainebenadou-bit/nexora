@@ -30,6 +30,20 @@ import { AuthContext, Role } from './common';
 
 const AUDIT_EXPORT_LIMIT = 10_000;
 
+/**
+ * RLS EXEMPTION (identity path, like auth — see docs/RLS.md):
+ * exportData/deleteAccount are cross-organization own-identity
+ * operations. They read the user's memberships and audit events
+ * across ALL organizations, check every organization's member list,
+ * and purge sole-member organizations. Scoping them to the caller's
+ * current organization via PrismaService.withOrganization would
+ * break them under RLS (rows in other orgs would be invisible), so
+ * they deliberately stay unscoped; every query is still constrained
+ * to the authenticated user's own id / their own memberships.
+ * There is no single-org tenant query in this service that should
+ * scope instead.
+ */
+
 type TransactionClient = Parameters<
   Parameters<PrismaService['$transaction']>[0]
 >[0];
@@ -187,7 +201,7 @@ export class AccountService {
     // organizations that survive remain as the trail; rows in deleted
     // organizations cascade away with them (unavoidable).
     for (const membership of memberships) {
-      await this.audit.record(this.prisma, {
+      await this.audit.recordScoped({
         orgId: membership.organizationId,
         actorId: user.id,
         actorName: user.fullName,

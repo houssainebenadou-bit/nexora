@@ -1027,90 +1027,96 @@ export class BackupService {
       employeeDocuments,
       notifications,
       auditEvents,
-    ] = await Promise.all([
-      this.prisma.organization.findUnique({ where: { id: organizationId } }),
-      this.prisma.category.findMany({ where, orderBy }),
-      this.prisma.warehouse.findMany({ where, orderBy }),
-      this.prisma.product.findMany({ where, orderBy }),
-      this.prisma.stockLevel.findMany({ where, orderBy }),
-      this.prisma.stockMovement.findMany({ where, orderBy }),
-      this.prisma.customer.findMany({ where, orderBy }),
-      this.prisma.salesOrder.findMany({
-        where,
-        include: { items: true },
-        orderBy,
-      }),
-      this.prisma.supplier.findMany({ where, orderBy }),
-      this.prisma.purchaseOrder.findMany({
-        where,
-        include: { items: true },
-        orderBy,
-      }),
-      this.prisma.invoice.findMany({ where, orderBy }),
-      // Round-3 collections; guarded so partial clients degrade.
-      typeof this.prisma.deliveryNote?.findMany === 'function'
-        ? this.prisma.deliveryNote.findMany({ where, orderBy })
-        : Promise.resolve([]),
-      typeof this.prisma.customerReturn?.findMany === 'function'
-        ? this.prisma.customerReturn.findMany({
-            where,
-            include: { items: true },
-            orderBy,
-          })
-        : Promise.resolve([]),
-      typeof this.prisma.lot?.findMany === 'function'
-        ? this.prisma.lot.findMany({ where, orderBy })
-        : Promise.resolve([]),
-      typeof this.prisma.expense?.findMany === 'function'
-        ? this.prisma.expense.findMany({ where, orderBy })
-        : Promise.resolve([]),
-      typeof this.prisma.purchaseReceipt?.findMany === 'function'
-        ? this.prisma.purchaseReceipt.findMany({ where, orderBy })
-        : Promise.resolve([]),
-      // v0.6 collections; guarded so partial clients degrade.
-      typeof this.prisma.promoCode?.findMany === 'function'
-        ? this.prisma.promoCode.findMany({ where, orderBy })
-        : Promise.resolve([]),
-      typeof this.prisma.employee?.findMany === 'function'
-        ? this.prisma.employee.findMany({ where, orderBy })
-        : Promise.resolve([]),
-      typeof this.prisma.attendance?.findMany === 'function'
-        ? this.prisma.attendance.findMany({ where, orderBy })
-        : Promise.resolve([]),
-      typeof this.prisma.leaveRequest?.findMany === 'function'
-        ? this.prisma.leaveRequest.findMany({ where, orderBy })
-        : Promise.resolve([]),
-      typeof this.prisma.payrollRun?.findMany === 'function'
-        ? this.prisma.payrollRun.findMany({ where, orderBy })
-        : Promise.resolve([]),
-      // Payslip has no organizationId; scope through its payroll run.
-      typeof this.prisma.payslip?.findMany === 'function'
-        ? this.prisma.payslip.findMany({
-            where: { payrollRun: { organizationId } },
-            orderBy,
-          })
-        : Promise.resolve([]),
-      // Metadata ONLY: the `data` blob (and uploadedById) is never
-      // even selected, so it cannot leak into the JSON backup.
-      typeof this.prisma.employeeDocument?.findMany === 'function'
-        ? this.prisma.employeeDocument.findMany({
-            where,
-            orderBy,
-            select: {
-              id: true,
-              employeeId: true,
-              name: true,
-              mimeType: true,
-              sizeBytes: true,
-              createdAt: true,
-            },
-          })
-        : Promise.resolve([]),
-      this.prisma.notification.findMany({ where, orderBy }),
-      includeAudit
-        ? this.prisma.auditEvent.findMany({ where, orderBy })
-        : Promise.resolve([]),
-    ]);
+    ] =
+      await this.prisma.withOrganization(
+        organizationId,
+        (tx) =>
+          Promise.all([
+            tx.organization.findUnique({ where: { id: organizationId } }),
+            tx.category.findMany({ where, orderBy }),
+            tx.warehouse.findMany({ where, orderBy }),
+            tx.product.findMany({ where, orderBy }),
+            tx.stockLevel.findMany({ where, orderBy }),
+            tx.stockMovement.findMany({ where, orderBy }),
+            tx.customer.findMany({ where, orderBy }),
+            tx.salesOrder.findMany({
+              where,
+              include: { items: true },
+              orderBy,
+            }),
+            tx.supplier.findMany({ where, orderBy }),
+            tx.purchaseOrder.findMany({
+              where,
+              include: { items: true },
+              orderBy,
+            }),
+            tx.invoice.findMany({ where, orderBy }),
+            // Round-3 collections; guarded so partial clients degrade.
+            typeof tx.deliveryNote?.findMany === 'function'
+              ? tx.deliveryNote.findMany({ where, orderBy })
+              : Promise.resolve([]),
+            typeof tx.customerReturn?.findMany === 'function'
+              ? tx.customerReturn.findMany({
+                  where,
+                  include: { items: true },
+                  orderBy,
+                })
+              : Promise.resolve([]),
+            typeof tx.lot?.findMany === 'function'
+              ? tx.lot.findMany({ where, orderBy })
+              : Promise.resolve([]),
+            typeof tx.expense?.findMany === 'function'
+              ? tx.expense.findMany({ where, orderBy })
+              : Promise.resolve([]),
+            typeof tx.purchaseReceipt?.findMany === 'function'
+              ? tx.purchaseReceipt.findMany({ where, orderBy })
+              : Promise.resolve([]),
+            // v0.6 collections; guarded so partial clients degrade.
+            typeof tx.promoCode?.findMany === 'function'
+              ? tx.promoCode.findMany({ where, orderBy })
+              : Promise.resolve([]),
+            typeof tx.employee?.findMany === 'function'
+              ? tx.employee.findMany({ where, orderBy })
+              : Promise.resolve([]),
+            typeof tx.attendance?.findMany === 'function'
+              ? tx.attendance.findMany({ where, orderBy })
+              : Promise.resolve([]),
+            typeof tx.leaveRequest?.findMany === 'function'
+              ? tx.leaveRequest.findMany({ where, orderBy })
+              : Promise.resolve([]),
+            typeof tx.payrollRun?.findMany === 'function'
+              ? tx.payrollRun.findMany({ where, orderBy })
+              : Promise.resolve([]),
+            // Payslip has no organizationId; scope through its payroll run.
+            typeof tx.payslip?.findMany === 'function'
+              ? tx.payslip.findMany({
+                  where: { payrollRun: { organizationId } },
+                  orderBy,
+                })
+              : Promise.resolve([]),
+            // Metadata ONLY: the `data` blob (and uploadedById) is never
+            // even selected, so it cannot leak into the JSON backup.
+            typeof tx.employeeDocument?.findMany === 'function'
+              ? tx.employeeDocument.findMany({
+                  where,
+                  orderBy,
+                  select: {
+                    id: true,
+                    employeeId: true,
+                    name: true,
+                    mimeType: true,
+                    sizeBytes: true,
+                    createdAt: true,
+                  },
+                })
+              : Promise.resolve([]),
+            tx.notification.findMany({ where, orderBy }),
+            includeAudit
+              ? tx.auditEvent.findMany({ where, orderBy })
+              : Promise.resolve([]),
+          ]),
+        { timeout: 55_000 },
+      );
     if (!organization) fail('organization not found');
 
     const backup = {
@@ -1468,6 +1474,7 @@ export class BackupService {
           }
         : {}),
     };
+    // After the scoped reads committed: recordFor self-scopes.
     await this.audit.recordFor(auth, organizationId, 'backup.export', 'organization', organizationId, {
       includeAudit,
     });
@@ -1478,6 +1485,9 @@ export class BackupService {
     const { organization, data } = validateBackup(backup);
 
     // Slug clash: the imported copy is named "<name> (imported)".
+    // The slug lookups below are deliberately unscoped: Organization
+    // slugs are globally unique, so checking only the caller's org
+    // would miss clashes (the unique constraint remains the backstop).
     let name = organization.name;
     let slug = slugify(name);
     if (await this.prisma.organization.findUnique({ where: { slug } })) {
@@ -1503,697 +1513,708 @@ export class BackupService {
     const dateOrNull = (value: unknown) =>
       value ? new Date(value as string) : null;
 
-    const result = await this.prisma.$transaction(async (tx) => {
-      const org = await tx.organization.create({
-        data: { ...organization, name, slug },
-      });
-      const organizationId = org.id;
-      await tx.membership.create({
-        data: { userId: auth.userId, organizationId, role: 'OWNER' },
-      });
-
-      // Warehouses: exactly one default (first flagged, else first,
-      // else a fresh Main warehouse).
-      const warehouseRows = data.warehouses.map((w) => ({
-        id: newId(w.id as string),
-        organizationId,
-        name: w.name as string,
-        code: (w.code as string | null) ?? null,
-        isDefault: false,
-        archivedAt: dateOrNull(w.archivedAt),
-        createdAt: date(w.createdAt),
-        updatedAt: date(w.updatedAt),
-      }));
-      let defaultWarehouseId: string;
-      if (warehouseRows.length === 0) {
-        const created = await tx.warehouse.create({
-          data: { organizationId, name: 'Main warehouse', isDefault: true },
+    // Pre-generate the new organization's id so the whole import
+    // transaction can run scoped to it: Organization/Membership and
+    // every tenant insert then pass the RLS WITH CHECK for the NEW
+    // org (scoping to the caller's org would reject them all).
+    // Validation above already ran, so an invalid payload never
+    // opens this transaction.
+    const newOrganizationId = randomUUID();
+    const result = await this.prisma.withOrganization(
+      newOrganizationId,
+      async (tx) => {
+        const org = await tx.organization.create({
+          data: { id: newOrganizationId, ...organization, name, slug },
         });
-        defaultWarehouseId = created.id;
-      } else {
-        const flagged = data.warehouses.findIndex(
-          (w) => w.isDefault === true && !w.archivedAt,
-        );
-        const defaultIndex = flagged >= 0 ? flagged : 0;
-        warehouseRows[defaultIndex].isDefault = true;
-        warehouseRows[defaultIndex].archivedAt = null;
-        defaultWarehouseId = warehouseRows[defaultIndex].id;
-        await tx.warehouse.createMany({ data: warehouseRows });
-      }
-
-      if (data.categories.length > 0) {
-        await tx.category.createMany({
-          data: data.categories.map((c) => ({
-            id: newId(c.id as string),
-            organizationId,
-            name: c.name as string,
-            createdAt: date(c.createdAt),
-          })),
+        const organizationId = org.id;
+        await tx.membership.create({
+          data: { userId: auth.userId, organizationId, role: 'OWNER' },
         });
-      }
-      if (data.products.length > 0) {
-        await tx.product.createMany({
-          data: data.products.map((p) => ({
-            id: newId(p.id as string),
-            organizationId,
-            categoryId: ref(p.categoryId),
-            name: p.name as string,
-            sku: p.sku as string,
-            unitPrice: reqMoney(p, 'unitPrice', 'products'),
-            costPrice:
-              p.costPrice !== undefined ? reqMoney(p, 'costPrice', 'products') : '0.00',
-            taxRate: (p.taxRate as number | undefined) ?? 20,
-            stock: p.stock as number,
-            reorderLevel: (p.reorderLevel as number | undefined) ?? 5,
-            trackLots: p.trackLots === true,
-            archivedAt: dateOrNull(p.archivedAt),
-            createdAt: date(p.createdAt),
-            updatedAt: date(p.updatedAt),
-          })),
-        });
-      }
 
-      // Levels from the backup, plus a default-warehouse level for any
-      // product that had none (quantity = its cached stock).
-      const productsWithLevels = new Set(
-        data.stockLevels.map((l) => l.productId as string),
-      );
-      const levelRows = data.stockLevels.map((l) => ({
-        id: newId(l.id as string),
-        organizationId,
-        productId: newId(l.productId as string),
-        warehouseId: newId(l.warehouseId as string),
-        quantity: l.quantity as number,
-      }));
-      for (const product of data.products) {
-        if (!productsWithLevels.has(product.id as string)) {
-          levelRows.push({
-            id: randomUUID(),
-            organizationId,
-            productId: newId(product.id as string),
-            warehouseId: defaultWarehouseId,
-            quantity: product.stock as number,
+        // Warehouses: exactly one default (first flagged, else first,
+        // else a fresh Main warehouse).
+        const warehouseRows = data.warehouses.map((w) => ({
+          id: newId(w.id as string),
+          organizationId,
+          name: w.name as string,
+          code: (w.code as string | null) ?? null,
+          isDefault: false,
+          archivedAt: dateOrNull(w.archivedAt),
+          createdAt: date(w.createdAt),
+          updatedAt: date(w.updatedAt),
+        }));
+        let defaultWarehouseId: string;
+        if (warehouseRows.length === 0) {
+          const created = await tx.warehouse.create({
+            data: { organizationId, name: 'Main warehouse', isDefault: true },
+          });
+          defaultWarehouseId = created.id;
+        } else {
+          const flagged = data.warehouses.findIndex(
+            (w) => w.isDefault === true && !w.archivedAt,
+          );
+          const defaultIndex = flagged >= 0 ? flagged : 0;
+          warehouseRows[defaultIndex].isDefault = true;
+          warehouseRows[defaultIndex].archivedAt = null;
+          defaultWarehouseId = warehouseRows[defaultIndex].id;
+          await tx.warehouse.createMany({ data: warehouseRows });
+        }
+
+        if (data.categories.length > 0) {
+          await tx.category.createMany({
+            data: data.categories.map((c) => ({
+              id: newId(c.id as string),
+              organizationId,
+              name: c.name as string,
+              createdAt: date(c.createdAt),
+            })),
           });
         }
-      }
-      if (levelRows.length > 0) {
-        await tx.stockLevel.createMany({ data: levelRows });
-      }
-
-      // Lots (remapped), plus LEGACY lots for trackLots products the
-      // backup carried without lots, so the lot invariant holds.
-      const lotRows = data.lots.map((l) => ({
-        id: newId(l.id as string),
-        organizationId,
-        productId: newId(l.productId as string),
-        warehouseId: newId(l.warehouseId as string),
-        lotNumber: l.lotNumber as string,
-        expiryDate: dateOrNull(l.expiryDate),
-        quantity: l.quantity as number,
-        receivedAt: date(l.receivedAt),
-        createdAt: date(l.createdAt),
-        updatedAt: date(l.updatedAt),
-      }));
-      const productsWithImportedLots = new Set(
-        data.lots.map((l) => l.productId as string),
-      );
-      for (const product of data.products) {
-        if (product.trackLots !== true) continue;
-        if (productsWithImportedLots.has(product.id as string)) continue;
-        for (const level of levelRows) {
-          if (level.productId !== newId(product.id as string)) continue;
-          if (level.quantity <= 0) continue;
-          lotRows.push({
-            id: randomUUID(),
-            organizationId,
-            productId: level.productId,
-            warehouseId: level.warehouseId,
-            lotNumber: 'LEGACY',
-            expiryDate: null,
-            quantity: level.quantity,
-            receivedAt: undefined,
-            createdAt: undefined,
-            updatedAt: undefined,
+        if (data.products.length > 0) {
+          await tx.product.createMany({
+            data: data.products.map((p) => ({
+              id: newId(p.id as string),
+              organizationId,
+              categoryId: ref(p.categoryId),
+              name: p.name as string,
+              sku: p.sku as string,
+              unitPrice: reqMoney(p, 'unitPrice', 'products'),
+              costPrice:
+                p.costPrice !== undefined ? reqMoney(p, 'costPrice', 'products') : '0.00',
+              taxRate: (p.taxRate as number | undefined) ?? 20,
+              stock: p.stock as number,
+              reorderLevel: (p.reorderLevel as number | undefined) ?? 5,
+              trackLots: p.trackLots === true,
+              archivedAt: dateOrNull(p.archivedAt),
+              createdAt: date(p.createdAt),
+              updatedAt: date(p.updatedAt),
+            })),
           });
         }
-      }
-      if (lotRows.length > 0) {
-        await tx.lot.createMany({ data: lotRows });
-      }
 
-      if (data.movements.length > 0) {
-        await tx.stockMovement.createMany({
-          data: data.movements.map((m) => ({
-            id: newId(m.id as string),
-            organizationId,
-            productId: newId(m.productId as string),
-            warehouseId: ref(m.warehouseId),
-            transferGroupId: (m.transferGroupId as string | null) ?? null,
-            quantity: m.quantity as number,
-            reason: m.reason as string,
-            createdAt: date(m.createdAt),
-          })),
-        });
-      }
-      if (data.customers.length > 0) {
-        await tx.customer.createMany({
-          data: data.customers.map((c) => ({
-            id: newId(c.id as string),
-            organizationId,
-            name: c.name as string,
-            email: (c.email as string | null) ?? null,
-            phone: (c.phone as string | null) ?? null,
-            address: (c.address as string | null) ?? null,
-            notes: (c.notes as string | null) ?? null,
-            discountPercent: optPercent(c, 'discountPercent', 'customers'),
-            archivedAt: dateOrNull(c.archivedAt),
-            createdAt: date(c.createdAt),
-            updatedAt: date(c.updatedAt),
-          })),
-        });
-      }
-      if (data.suppliers.length > 0) {
-        await tx.supplier.createMany({
-          data: data.suppliers.map((s) => ({
-            id: newId(s.id as string),
-            organizationId,
-            name: s.name as string,
-            email: (s.email as string | null) ?? null,
-            phone: (s.phone as string | null) ?? null,
-            address: (s.address as string | null) ?? null,
-            ice: (s.ice as string | null) ?? null,
-            archivedAt: dateOrNull(s.archivedAt),
-            createdAt: date(s.createdAt),
-            updatedAt: date(s.updatedAt),
-          })),
-        });
-      }
-      if (data.promoCodes.length > 0) {
-        await tx.promoCode.createMany({
-          data: data.promoCodes.map((c) => ({
-            id: newId(c.id as string),
-            organizationId,
-            code: c.code as string,
-            type: ((c.type as string | undefined) ?? 'PERCENT') as 'PERCENT' | 'FIXED',
-            value: reqMoney(c, 'value', 'promoCodes'),
-            minSubtotalHt: optMoneyOrNull(c, 'minSubtotalHt', 'promoCodes'),
-            maxUses: optIntOrNull(c, 'maxUses', 'promoCodes', 1, 1_000_000),
-            usedCount: (c.usedCount as number | undefined) ?? 0,
-            validFrom: dateOrNull(c.validFrom),
-            validUntil: dateOrNull(c.validUntil),
-            active: c.active !== false,
-            customerId: ref(c.customerId),
-            createdAt: date(c.createdAt),
-            updatedAt: date(c.updatedAt),
-          })),
-        });
-      }
-      if (data.orders.length > 0) {
-        await tx.salesOrder.createMany({
-          data: data.orders.map((o) => ({
-            id: newId(o.id as string),
-            organizationId,
-            customerId: newId(o.customerId as string),
-            customerName: o.customerName as string,
-            warehouseId: ref(o.warehouseId),
-            status: ((o.status as string | undefined) ?? 'CONFIRMED') as 'CONFIRMED' | 'CANCELLED',
-            total: reqMoney(o, 'total', 'orders'),
-            discountTotal: optMoney(o, 'discountTotal', 'orders'),
-            discountLabel: (o.discountLabel as string | null) ?? null,
-            promoCodeId: ref(o.promoCodeId),
-            idempotencyKey: o.idempotencyKey as string,
-            createdAt: date(o.createdAt),
-            updatedAt: date(o.updatedAt),
-          })),
-        });
-        const itemRows = data.orders.flatMap((o) =>
-          (o.items as Row[]).map((item) => ({
-            id: typeof item.id === 'string' ? newId(item.id) : randomUUID(),
-            orderId: newId(o.id as string),
-            productId: newId(item.productId as string),
-            productName: item.productName as string,
-            sku: item.sku as string,
-            unitPrice: reqMoney(item, 'unitPrice', 'orders.items'),
-            costPrice:
-              item.costPrice !== undefined
-                ? reqMoney(item, 'costPrice', 'orders.items')
-                : '0.00',
-            quantity: item.quantity as number,
-            lineTotal: reqMoney(item, 'lineTotal', 'orders.items'),
-            lotAllocations: Array.isArray(item.lotAllocations)
-              ? ((item.lotAllocations as Row[]).map((allocation) => ({
-                  ...allocation,
-                  lotId:
-                    typeof allocation.lotId === 'string' &&
-                    remap.has(allocation.lotId)
-                      ? remap.get(allocation.lotId)
-                      : null,
-                })) as never)
-              : Prisma.DbNull,
-          })),
+        // Levels from the backup, plus a default-warehouse level for any
+        // product that had none (quantity = its cached stock).
+        const productsWithLevels = new Set(
+          data.stockLevels.map((l) => l.productId as string),
         );
-        if (itemRows.length > 0) {
-          await tx.salesOrderItem.createMany({ data: itemRows });
+        const levelRows = data.stockLevels.map((l) => ({
+          id: newId(l.id as string),
+          organizationId,
+          productId: newId(l.productId as string),
+          warehouseId: newId(l.warehouseId as string),
+          quantity: l.quantity as number,
+        }));
+        for (const product of data.products) {
+          if (!productsWithLevels.has(product.id as string)) {
+            levelRows.push({
+              id: randomUUID(),
+              organizationId,
+              productId: newId(product.id as string),
+              warehouseId: defaultWarehouseId,
+              quantity: product.stock as number,
+            });
+          }
         }
-      }
-      if (data.purchaseOrders.length > 0) {
-        await tx.purchaseOrder.createMany({
-          data: data.purchaseOrders.map((po) => ({
-            id: newId(po.id as string),
-            organizationId,
-            supplierId: newId(po.supplierId as string),
-            supplierName: po.supplierName as string,
-            status: ((po.status as string | undefined) ?? 'DRAFT') as
-              | 'DRAFT'
-              | 'PENDING_APPROVAL'
-              | 'APPROVED'
-              | 'PARTIALLY_RECEIVED'
-              | 'RECEIVED'
-              | 'CANCELLED',
-            total: reqMoney(po, 'total', 'purchaseOrders'),
-            // Original user ids are not exported; the importer owns
-            // the imported history.
-            createdById: auth.userId,
-            approvedById:
-              po.status &&
-              !['DRAFT', 'PENDING_APPROVAL', 'CANCELLED'].includes(
-                po.status as string,
-              )
-                ? auth.userId
-                : null,
-            createdAt: date(po.createdAt),
-            updatedAt: date(po.updatedAt),
-          })),
-        });
-        const itemRows = data.purchaseOrders.flatMap((po) =>
-          (po.items as Row[]).map((item) => ({
-            id: typeof item.id === 'string' ? newId(item.id) : randomUUID(),
-            purchaseOrderId: newId(po.id as string),
-            productId: newId(item.productId as string),
-            productName: item.productName as string,
-            sku: item.sku as string,
-            quantity: item.quantity as number,
-            receivedQty: (item.receivedQty as number | undefined) ?? 0,
-            unitCost: reqMoney(item, 'unitCost', 'purchaseOrders.items'),
-            lineTotal: reqMoney(item, 'lineTotal', 'purchaseOrders.items'),
-          })),
+        if (levelRows.length > 0) {
+          await tx.stockLevel.createMany({ data: levelRows });
+        }
+
+        // Lots (remapped), plus LEGACY lots for trackLots products the
+        // backup carried without lots, so the lot invariant holds.
+        const lotRows = data.lots.map((l) => ({
+          id: newId(l.id as string),
+          organizationId,
+          productId: newId(l.productId as string),
+          warehouseId: newId(l.warehouseId as string),
+          lotNumber: l.lotNumber as string,
+          expiryDate: dateOrNull(l.expiryDate),
+          quantity: l.quantity as number,
+          receivedAt: date(l.receivedAt),
+          createdAt: date(l.createdAt),
+          updatedAt: date(l.updatedAt),
+        }));
+        const productsWithImportedLots = new Set(
+          data.lots.map((l) => l.productId as string),
         );
-        if (itemRows.length > 0) {
-          await tx.purchaseOrderItem.createMany({ data: itemRows });
+        for (const product of data.products) {
+          if (product.trackLots !== true) continue;
+          if (productsWithImportedLots.has(product.id as string)) continue;
+          for (const level of levelRows) {
+            if (level.productId !== newId(product.id as string)) continue;
+            if (level.quantity <= 0) continue;
+            lotRows.push({
+              id: randomUUID(),
+              organizationId,
+              productId: level.productId,
+              warehouseId: level.warehouseId,
+              lotNumber: 'LEGACY',
+              expiryDate: null,
+              quantity: level.quantity,
+              receivedAt: undefined,
+              createdAt: undefined,
+              updatedAt: undefined,
+            });
+          }
         }
-      }
-      if (data.invoices.length > 0) {
-        await tx.invoice.createMany({
-          data: data.invoices.map((inv) => ({
-            id: newId(inv.id as string),
-            organizationId,
-            orderId: newId(inv.orderId as string),
-            number: inv.number as string,
-            issuedAt: new Date(inv.issuedAt as string),
-            dueDate: new Date(inv.dueDate as string),
-            paidAt: dateOrNull(inv.paidAt),
-            status: ((inv.status as string | undefined) ?? 'ISSUED') as 'ISSUED' | 'PAID' | 'CANCELLED',
-            subtotalHt: reqMoney(inv, 'subtotalHt', 'invoices'),
-            discountHt: optMoney(inv, 'discountHt', 'invoices'),
-            discountLabel: (inv.discountLabel as string | null) ?? null,
-            totalTva: reqMoney(inv, 'totalTva', 'invoices'),
-            totalTtc: reqMoney(inv, 'totalTtc', 'invoices'),
-            customerSnapshot: inv.customerSnapshot as never,
-            orgSnapshot: inv.orgSnapshot as never,
-            lines: inv.lines as never,
-            createdAt: date(inv.createdAt),
-            updatedAt: date(inv.updatedAt),
-          })),
-        });
-        // Rebuild counters from the highest FAC-YYYY-NNNN per year so
-        // new invoices never reuse an imported number.
-        const counters = new Map<number, number>();
-        for (const inv of data.invoices) {
-          const match = /^FAC-(\d{4})-(\d+)$/.exec(inv.number as string);
-          if (!match) continue;
-          const year = Number(match[1]);
-          const seq = Number(match[2]);
-          counters.set(year, Math.max(counters.get(year) ?? 0, seq));
+        if (lotRows.length > 0) {
+          await tx.lot.createMany({ data: lotRows });
         }
-        for (const [year, lastNumber] of counters) {
-          await tx.invoiceCounter.create({
-            data: { organizationId, year, lastNumber },
+
+        if (data.movements.length > 0) {
+          await tx.stockMovement.createMany({
+            data: data.movements.map((m) => ({
+              id: newId(m.id as string),
+              organizationId,
+              productId: newId(m.productId as string),
+              warehouseId: ref(m.warehouseId),
+              transferGroupId: (m.transferGroupId as string | null) ?? null,
+              quantity: m.quantity as number,
+              reason: m.reason as string,
+              createdAt: date(m.createdAt),
+            })),
           });
         }
-      }
-      if (data.deliveryNotes.length > 0) {
-        await tx.deliveryNote.createMany({
-          data: data.deliveryNotes.map((n) => ({
-            id: newId(n.id as string),
-            organizationId,
-            orderId: newId(n.orderId as string),
-            number: n.number as string,
-            status: ((n.status as string | undefined) ?? 'PREPARED') as
-              | 'PREPARED'
-              | 'DELIVERED'
-              | 'CANCELLED',
-            warehouseId: ref(n.warehouseId),
-            warehouseName: (n.warehouseName as string | null) ?? null,
-            customerName: n.customerName as string,
-            recipientName: n.recipientName as string,
-            deliveryAddress: (n.deliveryAddress as string | null) ?? null,
-            deliveryDate: dateOrNull(n.deliveryDate),
-            deliveredAt: dateOrNull(n.deliveredAt),
-            receivedBy: (n.receivedBy as string | null) ?? null,
-            items: (n.items as Row[]).map((item) => ({
-              ...item,
+        if (data.customers.length > 0) {
+          await tx.customer.createMany({
+            data: data.customers.map((c) => ({
+              id: newId(c.id as string),
+              organizationId,
+              name: c.name as string,
+              email: (c.email as string | null) ?? null,
+              phone: (c.phone as string | null) ?? null,
+              address: (c.address as string | null) ?? null,
+              notes: (c.notes as string | null) ?? null,
+              discountPercent: optPercent(c, 'discountPercent', 'customers'),
+              archivedAt: dateOrNull(c.archivedAt),
+              createdAt: date(c.createdAt),
+              updatedAt: date(c.updatedAt),
+            })),
+          });
+        }
+        if (data.suppliers.length > 0) {
+          await tx.supplier.createMany({
+            data: data.suppliers.map((s) => ({
+              id: newId(s.id as string),
+              organizationId,
+              name: s.name as string,
+              email: (s.email as string | null) ?? null,
+              phone: (s.phone as string | null) ?? null,
+              address: (s.address as string | null) ?? null,
+              ice: (s.ice as string | null) ?? null,
+              archivedAt: dateOrNull(s.archivedAt),
+              createdAt: date(s.createdAt),
+              updatedAt: date(s.updatedAt),
+            })),
+          });
+        }
+        if (data.promoCodes.length > 0) {
+          await tx.promoCode.createMany({
+            data: data.promoCodes.map((c) => ({
+              id: newId(c.id as string),
+              organizationId,
+              code: c.code as string,
+              type: ((c.type as string | undefined) ?? 'PERCENT') as 'PERCENT' | 'FIXED',
+              value: reqMoney(c, 'value', 'promoCodes'),
+              minSubtotalHt: optMoneyOrNull(c, 'minSubtotalHt', 'promoCodes'),
+              maxUses: optIntOrNull(c, 'maxUses', 'promoCodes', 1, 1_000_000),
+              usedCount: (c.usedCount as number | undefined) ?? 0,
+              validFrom: dateOrNull(c.validFrom),
+              validUntil: dateOrNull(c.validUntil),
+              active: c.active !== false,
+              customerId: ref(c.customerId),
+              createdAt: date(c.createdAt),
+              updatedAt: date(c.updatedAt),
+            })),
+          });
+        }
+        if (data.orders.length > 0) {
+          await tx.salesOrder.createMany({
+            data: data.orders.map((o) => ({
+              id: newId(o.id as string),
+              organizationId,
+              customerId: newId(o.customerId as string),
+              customerName: o.customerName as string,
+              warehouseId: ref(o.warehouseId),
+              status: ((o.status as string | undefined) ?? 'CONFIRMED') as 'CONFIRMED' | 'CANCELLED',
+              total: reqMoney(o, 'total', 'orders'),
+              discountTotal: optMoney(o, 'discountTotal', 'orders'),
+              discountLabel: (o.discountLabel as string | null) ?? null,
+              promoCodeId: ref(o.promoCodeId),
+              idempotencyKey: o.idempotencyKey as string,
+              createdAt: date(o.createdAt),
+              updatedAt: date(o.updatedAt),
+            })),
+          });
+          const itemRows = data.orders.flatMap((o) =>
+            (o.items as Row[]).map((item) => ({
+              id: typeof item.id === 'string' ? newId(item.id) : randomUUID(),
+              orderId: newId(o.id as string),
               productId: newId(item.productId as string),
-            })) as never,
-            customerSnapshot: n.customerSnapshot as never,
-            orgSnapshot: n.orgSnapshot as never,
-            createdById: auth.userId,
-            createdAt: date(n.createdAt),
-            updatedAt: date(n.updatedAt),
-          })),
-        });
-        // Rebuild counters from the highest BL-YYYY-NNNN per year.
-        const counters = new Map<number, number>();
-        for (const note of data.deliveryNotes) {
-          const match = /^BL-(\d{4})-(\d+)$/.exec(note.number as string);
-          if (!match) continue;
-          const year = Number(match[1]);
-          const seq = Number(match[2]);
-          counters.set(year, Math.max(counters.get(year) ?? 0, seq));
+              productName: item.productName as string,
+              sku: item.sku as string,
+              unitPrice: reqMoney(item, 'unitPrice', 'orders.items'),
+              costPrice:
+                item.costPrice !== undefined
+                  ? reqMoney(item, 'costPrice', 'orders.items')
+                  : '0.00',
+              quantity: item.quantity as number,
+              lineTotal: reqMoney(item, 'lineTotal', 'orders.items'),
+              lotAllocations: Array.isArray(item.lotAllocations)
+                ? ((item.lotAllocations as Row[]).map((allocation) => ({
+                    ...allocation,
+                    lotId:
+                      typeof allocation.lotId === 'string' &&
+                      remap.has(allocation.lotId)
+                        ? remap.get(allocation.lotId)
+                        : null,
+                  })) as never)
+                : Prisma.DbNull,
+            })),
+          );
+          if (itemRows.length > 0) {
+            await tx.salesOrderItem.createMany({ data: itemRows });
+          }
         }
-        for (const [year, lastNumber] of counters) {
-          await tx.deliveryNoteCounter.create({
-            data: { organizationId, year, lastNumber },
+        if (data.purchaseOrders.length > 0) {
+          await tx.purchaseOrder.createMany({
+            data: data.purchaseOrders.map((po) => ({
+              id: newId(po.id as string),
+              organizationId,
+              supplierId: newId(po.supplierId as string),
+              supplierName: po.supplierName as string,
+              status: ((po.status as string | undefined) ?? 'DRAFT') as
+                | 'DRAFT'
+                | 'PENDING_APPROVAL'
+                | 'APPROVED'
+                | 'PARTIALLY_RECEIVED'
+                | 'RECEIVED'
+                | 'CANCELLED',
+              total: reqMoney(po, 'total', 'purchaseOrders'),
+              // Original user ids are not exported; the importer owns
+              // the imported history.
+              createdById: auth.userId,
+              approvedById:
+                po.status &&
+                !['DRAFT', 'PENDING_APPROVAL', 'CANCELLED'].includes(
+                  po.status as string,
+                )
+                  ? auth.userId
+                  : null,
+              createdAt: date(po.createdAt),
+              updatedAt: date(po.updatedAt),
+            })),
+          });
+          const itemRows = data.purchaseOrders.flatMap((po) =>
+            (po.items as Row[]).map((item) => ({
+              id: typeof item.id === 'string' ? newId(item.id) : randomUUID(),
+              purchaseOrderId: newId(po.id as string),
+              productId: newId(item.productId as string),
+              productName: item.productName as string,
+              sku: item.sku as string,
+              quantity: item.quantity as number,
+              receivedQty: (item.receivedQty as number | undefined) ?? 0,
+              unitCost: reqMoney(item, 'unitCost', 'purchaseOrders.items'),
+              lineTotal: reqMoney(item, 'lineTotal', 'purchaseOrders.items'),
+            })),
+          );
+          if (itemRows.length > 0) {
+            await tx.purchaseOrderItem.createMany({ data: itemRows });
+          }
+        }
+        if (data.invoices.length > 0) {
+          await tx.invoice.createMany({
+            data: data.invoices.map((inv) => ({
+              id: newId(inv.id as string),
+              organizationId,
+              orderId: newId(inv.orderId as string),
+              number: inv.number as string,
+              issuedAt: new Date(inv.issuedAt as string),
+              dueDate: new Date(inv.dueDate as string),
+              paidAt: dateOrNull(inv.paidAt),
+              status: ((inv.status as string | undefined) ?? 'ISSUED') as 'ISSUED' | 'PAID' | 'CANCELLED',
+              subtotalHt: reqMoney(inv, 'subtotalHt', 'invoices'),
+              discountHt: optMoney(inv, 'discountHt', 'invoices'),
+              discountLabel: (inv.discountLabel as string | null) ?? null,
+              totalTva: reqMoney(inv, 'totalTva', 'invoices'),
+              totalTtc: reqMoney(inv, 'totalTtc', 'invoices'),
+              customerSnapshot: inv.customerSnapshot as never,
+              orgSnapshot: inv.orgSnapshot as never,
+              lines: inv.lines as never,
+              createdAt: date(inv.createdAt),
+              updatedAt: date(inv.updatedAt),
+            })),
+          });
+          // Rebuild counters from the highest FAC-YYYY-NNNN per year so
+          // new invoices never reuse an imported number.
+          const counters = new Map<number, number>();
+          for (const inv of data.invoices) {
+            const match = /^FAC-(\d{4})-(\d+)$/.exec(inv.number as string);
+            if (!match) continue;
+            const year = Number(match[1]);
+            const seq = Number(match[2]);
+            counters.set(year, Math.max(counters.get(year) ?? 0, seq));
+          }
+          for (const [year, lastNumber] of counters) {
+            await tx.invoiceCounter.create({
+              data: { organizationId, year, lastNumber },
+            });
+          }
+        }
+        if (data.deliveryNotes.length > 0) {
+          await tx.deliveryNote.createMany({
+            data: data.deliveryNotes.map((n) => ({
+              id: newId(n.id as string),
+              organizationId,
+              orderId: newId(n.orderId as string),
+              number: n.number as string,
+              status: ((n.status as string | undefined) ?? 'PREPARED') as
+                | 'PREPARED'
+                | 'DELIVERED'
+                | 'CANCELLED',
+              warehouseId: ref(n.warehouseId),
+              warehouseName: (n.warehouseName as string | null) ?? null,
+              customerName: n.customerName as string,
+              recipientName: n.recipientName as string,
+              deliveryAddress: (n.deliveryAddress as string | null) ?? null,
+              deliveryDate: dateOrNull(n.deliveryDate),
+              deliveredAt: dateOrNull(n.deliveredAt),
+              receivedBy: (n.receivedBy as string | null) ?? null,
+              items: (n.items as Row[]).map((item) => ({
+                ...item,
+                productId: newId(item.productId as string),
+              })) as never,
+              customerSnapshot: n.customerSnapshot as never,
+              orgSnapshot: n.orgSnapshot as never,
+              createdById: auth.userId,
+              createdAt: date(n.createdAt),
+              updatedAt: date(n.updatedAt),
+            })),
+          });
+          // Rebuild counters from the highest BL-YYYY-NNNN per year.
+          const counters = new Map<number, number>();
+          for (const note of data.deliveryNotes) {
+            const match = /^BL-(\d{4})-(\d+)$/.exec(note.number as string);
+            if (!match) continue;
+            const year = Number(match[1]);
+            const seq = Number(match[2]);
+            counters.set(year, Math.max(counters.get(year) ?? 0, seq));
+          }
+          for (const [year, lastNumber] of counters) {
+            await tx.deliveryNoteCounter.create({
+              data: { organizationId, year, lastNumber },
+            });
+          }
+        }
+        if (data.customerReturns.length > 0) {
+          await tx.customerReturn.createMany({
+            data: data.customerReturns.map((r) => ({
+              id: newId(r.id as string),
+              organizationId,
+              orderId: newId(r.orderId as string),
+              invoiceId:
+                typeof r.invoiceId === 'string' && remap.has(r.invoiceId)
+                  ? remap.get(r.invoiceId)
+                  : null,
+              customerId: newId(r.customerId as string),
+              customerName: r.customerName as string,
+              warehouseId: ref(r.warehouseId),
+              warehouseName: (r.warehouseName as string | null) ?? null,
+              number: r.number as string,
+              status: ((r.status as string | undefined) ?? 'CONFIRMED') as
+                | 'CONFIRMED'
+                | 'CANCELLED',
+              reason: (r.reason as string | null) ?? null,
+              subtotalHt: reqMoney(r, 'subtotalHt', 'customerReturns'),
+              totalTva: reqMoney(r, 'totalTva', 'customerReturns'),
+              totalTtc: reqMoney(r, 'totalTtc', 'customerReturns'),
+              customerSnapshot: r.customerSnapshot as never,
+              orgSnapshot: r.orgSnapshot as never,
+              createdById: auth.userId,
+              confirmedAt: date(r.confirmedAt),
+              cancelledAt: dateOrNull(r.cancelledAt),
+              createdAt: date(r.createdAt),
+              updatedAt: date(r.updatedAt),
+            })),
+          });
+          const returnItemRows = data.customerReturns.flatMap((r) =>
+            (r.items as Row[]).map((item) => ({
+              id: typeof item.id === 'string' ? newId(item.id) : randomUUID(),
+              returnId: newId(r.id as string),
+              orderItemId:
+                typeof item.orderItemId === 'string' &&
+                remap.has(item.orderItemId)
+                  ? remap.get(item.orderItemId)
+                  : null,
+              productId: newId(item.productId as string),
+              productName: item.productName as string,
+              sku: item.sku as string,
+              condition: ((item.condition as string | undefined) ??
+                'RESELLABLE') as 'RESELLABLE' | 'DAMAGED',
+              quantity: item.quantity as number,
+              unitPrice: reqMoney(item, 'unitPrice', 'customerReturns.items'),
+              costPrice:
+                item.costPrice !== undefined
+                  ? reqMoney(item, 'costPrice', 'customerReturns.items')
+                  : '0.00',
+              taxRate: (item.taxRate as number | undefined) ?? 20,
+              lineHt: reqMoney(item, 'lineHt', 'customerReturns.items'),
+              lineTva: reqMoney(item, 'lineTva', 'customerReturns.items'),
+              lineTtc: reqMoney(item, 'lineTtc', 'customerReturns.items'),
+              lotAllocations: Array.isArray(item.lotAllocations)
+                ? ((item.lotAllocations as Row[]).map((allocation) => ({
+                    ...allocation,
+                    lotId:
+                      typeof allocation.lotId === 'string' &&
+                      remap.has(allocation.lotId)
+                        ? remap.get(allocation.lotId)
+                        : null,
+                  })) as never)
+                : Prisma.DbNull,
+            })),
+          );
+          if (returnItemRows.length > 0) {
+            await tx.customerReturnItem.createMany({ data: returnItemRows });
+          }
+          // Rebuild counters from the highest RET-YYYY-NNNN per year.
+          const counters = new Map<number, number>();
+          for (const ret of data.customerReturns) {
+            const match = /^RET-(\d{4})-(\d+)$/.exec(ret.number as string);
+            if (!match) continue;
+            const year = Number(match[1]);
+            const seq = Number(match[2]);
+            counters.set(year, Math.max(counters.get(year) ?? 0, seq));
+          }
+          for (const [year, lastNumber] of counters) {
+            await tx.customerReturnCounter.create({
+              data: { organizationId, year, lastNumber },
+            });
+          }
+        }
+        if (data.expenses.length > 0) {
+          await tx.expense.createMany({
+            data: data.expenses.map((e) => ({
+              id: newId(e.id as string),
+              organizationId,
+              category: e.category as never,
+              label: e.label as string,
+              amount: reqMoney(e, 'amount', 'expenses'),
+              date: new Date(e.date as string),
+              paymentMethod: ((e.paymentMethod as string | undefined) ??
+                'CASH') as never,
+              supplierId: ref(e.supplierId),
+              note: (e.note as string | null) ?? null,
+              createdById: auth.userId,
+              createdAt: date(e.createdAt),
+              updatedAt: date(e.updatedAt),
+            })),
           });
         }
-      }
-      if (data.customerReturns.length > 0) {
-        await tx.customerReturn.createMany({
-          data: data.customerReturns.map((r) => ({
-            id: newId(r.id as string),
-            organizationId,
-            orderId: newId(r.orderId as string),
-            invoiceId:
-              typeof r.invoiceId === 'string' && remap.has(r.invoiceId)
-                ? remap.get(r.invoiceId)
-                : null,
-            customerId: newId(r.customerId as string),
-            customerName: r.customerName as string,
-            warehouseId: ref(r.warehouseId),
-            warehouseName: (r.warehouseName as string | null) ?? null,
-            number: r.number as string,
-            status: ((r.status as string | undefined) ?? 'CONFIRMED') as
-              | 'CONFIRMED'
-              | 'CANCELLED',
-            reason: (r.reason as string | null) ?? null,
-            subtotalHt: reqMoney(r, 'subtotalHt', 'customerReturns'),
-            totalTva: reqMoney(r, 'totalTva', 'customerReturns'),
-            totalTtc: reqMoney(r, 'totalTtc', 'customerReturns'),
-            customerSnapshot: r.customerSnapshot as never,
-            orgSnapshot: r.orgSnapshot as never,
-            createdById: auth.userId,
-            confirmedAt: date(r.confirmedAt),
-            cancelledAt: dateOrNull(r.cancelledAt),
-            createdAt: date(r.createdAt),
-            updatedAt: date(r.updatedAt),
-          })),
-        });
-        const returnItemRows = data.customerReturns.flatMap((r) =>
-          (r.items as Row[]).map((item) => ({
-            id: typeof item.id === 'string' ? newId(item.id) : randomUUID(),
-            returnId: newId(r.id as string),
-            orderItemId:
-              typeof item.orderItemId === 'string' &&
-              remap.has(item.orderItemId)
-                ? remap.get(item.orderItemId)
-                : null,
-            productId: newId(item.productId as string),
-            productName: item.productName as string,
-            sku: item.sku as string,
-            condition: ((item.condition as string | undefined) ??
-              'RESELLABLE') as 'RESELLABLE' | 'DAMAGED',
-            quantity: item.quantity as number,
-            unitPrice: reqMoney(item, 'unitPrice', 'customerReturns.items'),
-            costPrice:
-              item.costPrice !== undefined
-                ? reqMoney(item, 'costPrice', 'customerReturns.items')
-                : '0.00',
-            taxRate: (item.taxRate as number | undefined) ?? 20,
-            lineHt: reqMoney(item, 'lineHt', 'customerReturns.items'),
-            lineTva: reqMoney(item, 'lineTva', 'customerReturns.items'),
-            lineTtc: reqMoney(item, 'lineTtc', 'customerReturns.items'),
-            lotAllocations: Array.isArray(item.lotAllocations)
-              ? ((item.lotAllocations as Row[]).map((allocation) => ({
-                  ...allocation,
-                  lotId:
-                    typeof allocation.lotId === 'string' &&
-                    remap.has(allocation.lotId)
-                      ? remap.get(allocation.lotId)
-                      : null,
-                })) as never)
-              : Prisma.DbNull,
-          })),
-        );
-        if (returnItemRows.length > 0) {
-          await tx.customerReturnItem.createMany({ data: returnItemRows });
-        }
-        // Rebuild counters from the highest RET-YYYY-NNNN per year.
-        const counters = new Map<number, number>();
-        for (const ret of data.customerReturns) {
-          const match = /^RET-(\d{4})-(\d+)$/.exec(ret.number as string);
-          if (!match) continue;
-          const year = Number(match[1]);
-          const seq = Number(match[2]);
-          counters.set(year, Math.max(counters.get(year) ?? 0, seq));
-        }
-        for (const [year, lastNumber] of counters) {
-          await tx.customerReturnCounter.create({
-            data: { organizationId, year, lastNumber },
+        if (data.purchaseReceipts.length > 0) {
+          await tx.purchaseReceipt.createMany({
+            data: data.purchaseReceipts.map((r) => ({
+              id: newId(r.id as string),
+              organizationId,
+              purchaseOrderId: newId(r.purchaseOrderId as string),
+              productId: newId(r.productId as string),
+              warehouseId: ref(r.warehouseId),
+              quantity: r.quantity as number,
+              unitCost: reqMoney(r, 'unitCost', 'purchaseReceipts'),
+              total: reqMoney(r, 'total', 'purchaseReceipts'),
+              createdAt: date(r.createdAt),
+            })),
           });
         }
-      }
-      if (data.expenses.length > 0) {
-        await tx.expense.createMany({
-          data: data.expenses.map((e) => ({
-            id: newId(e.id as string),
-            organizationId,
-            category: e.category as never,
-            label: e.label as string,
-            amount: reqMoney(e, 'amount', 'expenses'),
-            date: new Date(e.date as string),
-            paymentMethod: ((e.paymentMethod as string | undefined) ??
-              'CASH') as never,
-            supplierId: ref(e.supplierId),
-            note: (e.note as string | null) ?? null,
-            createdById: auth.userId,
-            createdAt: date(e.createdAt),
-            updatedAt: date(e.updatedAt),
-          })),
-        });
-      }
-      if (data.purchaseReceipts.length > 0) {
-        await tx.purchaseReceipt.createMany({
-          data: data.purchaseReceipts.map((r) => ({
-            id: newId(r.id as string),
-            organizationId,
-            purchaseOrderId: newId(r.purchaseOrderId as string),
-            productId: newId(r.productId as string),
-            warehouseId: ref(r.warehouseId),
-            quantity: r.quantity as number,
-            unitCost: reqMoney(r, 'unitCost', 'purchaseReceipts'),
-            total: reqMoney(r, 'total', 'purchaseReceipts'),
-            createdAt: date(r.createdAt),
-          })),
-        });
-      }
-      if (data.employees.length > 0) {
-        await tx.employee.createMany({
-          data: data.employees.map((e) => ({
-            id: newId(e.id as string),
-            organizationId,
-            firstName: e.firstName as string,
-            lastName: e.lastName as string,
-            email: (e.email as string | null) ?? null,
-            phone: (e.phone as string | null) ?? null,
-            cin: (e.cin as string | null) ?? null,
-            position: e.position as string,
-            department: (e.department as string | null) ?? null,
-            contractType: ((e.contractType as string | undefined) ?? 'CDI') as
-              | 'CDI'
-              | 'CDD'
-              | 'STAGE'
-              | 'FREELANCE',
-            hireDate: new Date(e.hireDate as string),
-            endDate: dateOrNull(e.endDate),
-            baseSalary: reqMoney(e, 'baseSalary', 'employees'),
-            dependents: (e.dependents as number | undefined) ?? 0,
-            archivedAt: dateOrNull(e.archivedAt),
-            createdAt: date(e.createdAt),
-            updatedAt: date(e.updatedAt),
-          })),
-        });
-      }
-      if (data.attendance.length > 0) {
-        await tx.attendance.createMany({
-          data: data.attendance.map((a) => ({
-            id: newId(a.id as string),
-            organizationId,
-            employeeId: newId(a.employeeId as string),
-            date: new Date(a.date as string),
-            status: ((a.status as string | undefined) ?? 'PRESENT') as
-              | 'PRESENT'
-              | 'ABSENT'
-              | 'LEAVE'
-              | 'SICK',
-            note: (a.note as string | null) ?? null,
-            createdAt: date(a.createdAt),
-            updatedAt: date(a.updatedAt),
-          })),
-        });
-      }
-      if (data.leaveRequests.length > 0) {
-        await tx.leaveRequest.createMany({
-          data: data.leaveRequests.map((l) => ({
-            id: newId(l.id as string),
-            organizationId,
-            employeeId: newId(l.employeeId as string),
-            type: ((l.type as string | undefined) ?? 'ANNUAL') as
-              | 'ANNUAL'
-              | 'SICK'
-              | 'UNPAID'
-              | 'OTHER',
-            startDate: new Date(l.startDate as string),
-            endDate: new Date(l.endDate as string),
-            status: ((l.status as string | undefined) ?? 'PENDING') as
-              | 'PENDING'
-              | 'APPROVED'
-              | 'REJECTED',
-            reason: (l.reason as string | null) ?? null,
-            // Original decider ids are not exported; a decided request
-            // is attributed to the importer (like purchase orders).
-            decidedById:
-              l.status && l.status !== 'PENDING' ? auth.userId : null,
-            createdAt: date(l.createdAt),
-            updatedAt: date(l.updatedAt),
-          })),
-        });
-      }
-      if (data.payrollRuns.length > 0) {
-        await tx.payrollRun.createMany({
-          data: data.payrollRuns.map((r) => ({
-            id: newId(r.id as string),
-            organizationId,
-            periodYear: r.periodYear as number,
-            periodMonth: r.periodMonth as number,
-            status: ((r.status as string | undefined) ?? 'DRAFT') as
-              | 'DRAFT'
-              | 'FINALIZED',
-            totalGross: optMoney(r, 'totalGross', 'payrollRuns'),
-            totalNet: optMoney(r, 'totalNet', 'payrollRuns'),
-            totalWithheld: optMoney(r, 'totalWithheld', 'payrollRuns'),
-            // Original creator ids are not exported; the importer owns
-            // the imported history.
-            createdById: auth.userId,
-            finalizedAt: dateOrNull(r.finalizedAt),
-            createdAt: date(r.createdAt),
-            updatedAt: date(r.updatedAt),
-          })),
-        });
-      }
-      if (data.payslips.length > 0) {
-        await tx.payslip.createMany({
-          data: data.payslips.map((slip) => ({
-            id: newId(slip.id as string),
-            payrollRunId: newId(slip.payrollRunId as string),
-            employeeId: newId(slip.employeeId as string),
-            employeeName: slip.employeeName as string,
-            position: slip.position as string,
-            baseSalary: reqMoney(slip, 'baseSalary', 'payslips'),
-            workedDays: slip.workedDays as number,
-            absentDays: slip.absentDays as number,
-            gross: reqMoney(slip, 'gross', 'payslips'),
-            cnss: reqMoney(slip, 'cnss', 'payslips'),
-            amo: reqMoney(slip, 'amo', 'payslips'),
-            ir: reqMoney(slip, 'ir', 'payslips'),
-            net: reqMoney(slip, 'net', 'payslips'),
-            breakdown: slip.breakdown as never,
-            createdAt: date(slip.createdAt),
-          })),
-        });
-      }
-      // Employee documents are exported as metadata only (no blob),
-      // so import intentionally recreates NO document rows: a row
-      // without its file would be a broken download. The skipped
-      // metadata count is reported in the import result counts
-      // (employeeDocumentsSkipped) so the loss is visible, and the
-      // files must be re-uploaded in the new organization.
-      if (data.notifications.length > 0) {
-        await tx.notification.createMany({
-          data: data.notifications.map((n) => ({
-            id: newId(n.id as string),
-            organizationId,
-            type: n.type as string,
-            severity: n.severity as string,
-            entityType: (n.entityType as string | null) ?? null,
-            entityId:
-              typeof n.entityId === 'string' && remap.has(n.entityId)
-                ? remap.get(n.entityId)
-                : null,
-            // Alert dedupe keys/params embed entity ids; remap them so
-            // evaluation reconciles instead of duplicating alerts.
-            dedupeKey: (() => {
-              const key = n.dedupeKey as string;
-              const sep = key.lastIndexOf(':');
-              const suffix = sep >= 0 ? key.slice(sep + 1) : '';
-              return remap.has(suffix)
-                ? `${key.slice(0, sep + 1)}${remap.get(suffix)}`
-                : key;
-            })(),
-            params: (() => {
-              const params = { ...(n.params as Row) };
-              for (const field of [
-                'productId',
-                'invoiceId',
-                'lotId',
-                'customerId',
-                'employeeId',
-                'payrollRunId',
-                'promoCodeId',
-              ]) {
-                const value = params[field];
-                if (typeof value === 'string' && remap.has(value)) {
-                  params[field] = remap.get(value);
+        if (data.employees.length > 0) {
+          await tx.employee.createMany({
+            data: data.employees.map((e) => ({
+              id: newId(e.id as string),
+              organizationId,
+              firstName: e.firstName as string,
+              lastName: e.lastName as string,
+              email: (e.email as string | null) ?? null,
+              phone: (e.phone as string | null) ?? null,
+              cin: (e.cin as string | null) ?? null,
+              position: e.position as string,
+              department: (e.department as string | null) ?? null,
+              contractType: ((e.contractType as string | undefined) ?? 'CDI') as
+                | 'CDI'
+                | 'CDD'
+                | 'STAGE'
+                | 'FREELANCE',
+              hireDate: new Date(e.hireDate as string),
+              endDate: dateOrNull(e.endDate),
+              baseSalary: reqMoney(e, 'baseSalary', 'employees'),
+              dependents: (e.dependents as number | undefined) ?? 0,
+              archivedAt: dateOrNull(e.archivedAt),
+              createdAt: date(e.createdAt),
+              updatedAt: date(e.updatedAt),
+            })),
+          });
+        }
+        if (data.attendance.length > 0) {
+          await tx.attendance.createMany({
+            data: data.attendance.map((a) => ({
+              id: newId(a.id as string),
+              organizationId,
+              employeeId: newId(a.employeeId as string),
+              date: new Date(a.date as string),
+              status: ((a.status as string | undefined) ?? 'PRESENT') as
+                | 'PRESENT'
+                | 'ABSENT'
+                | 'LEAVE'
+                | 'SICK',
+              note: (a.note as string | null) ?? null,
+              createdAt: date(a.createdAt),
+              updatedAt: date(a.updatedAt),
+            })),
+          });
+        }
+        if (data.leaveRequests.length > 0) {
+          await tx.leaveRequest.createMany({
+            data: data.leaveRequests.map((l) => ({
+              id: newId(l.id as string),
+              organizationId,
+              employeeId: newId(l.employeeId as string),
+              type: ((l.type as string | undefined) ?? 'ANNUAL') as
+                | 'ANNUAL'
+                | 'SICK'
+                | 'UNPAID'
+                | 'OTHER',
+              startDate: new Date(l.startDate as string),
+              endDate: new Date(l.endDate as string),
+              status: ((l.status as string | undefined) ?? 'PENDING') as
+                | 'PENDING'
+                | 'APPROVED'
+                | 'REJECTED',
+              reason: (l.reason as string | null) ?? null,
+              // Original decider ids are not exported; a decided request
+              // is attributed to the importer (like purchase orders).
+              decidedById:
+                l.status && l.status !== 'PENDING' ? auth.userId : null,
+              createdAt: date(l.createdAt),
+              updatedAt: date(l.updatedAt),
+            })),
+          });
+        }
+        if (data.payrollRuns.length > 0) {
+          await tx.payrollRun.createMany({
+            data: data.payrollRuns.map((r) => ({
+              id: newId(r.id as string),
+              organizationId,
+              periodYear: r.periodYear as number,
+              periodMonth: r.periodMonth as number,
+              status: ((r.status as string | undefined) ?? 'DRAFT') as
+                | 'DRAFT'
+                | 'FINALIZED',
+              totalGross: optMoney(r, 'totalGross', 'payrollRuns'),
+              totalNet: optMoney(r, 'totalNet', 'payrollRuns'),
+              totalWithheld: optMoney(r, 'totalWithheld', 'payrollRuns'),
+              // Original creator ids are not exported; the importer owns
+              // the imported history.
+              createdById: auth.userId,
+              finalizedAt: dateOrNull(r.finalizedAt),
+              createdAt: date(r.createdAt),
+              updatedAt: date(r.updatedAt),
+            })),
+          });
+        }
+        if (data.payslips.length > 0) {
+          await tx.payslip.createMany({
+            data: data.payslips.map((slip) => ({
+              id: newId(slip.id as string),
+              payrollRunId: newId(slip.payrollRunId as string),
+              employeeId: newId(slip.employeeId as string),
+              employeeName: slip.employeeName as string,
+              position: slip.position as string,
+              baseSalary: reqMoney(slip, 'baseSalary', 'payslips'),
+              workedDays: slip.workedDays as number,
+              absentDays: slip.absentDays as number,
+              gross: reqMoney(slip, 'gross', 'payslips'),
+              cnss: reqMoney(slip, 'cnss', 'payslips'),
+              amo: reqMoney(slip, 'amo', 'payslips'),
+              ir: reqMoney(slip, 'ir', 'payslips'),
+              net: reqMoney(slip, 'net', 'payslips'),
+              breakdown: slip.breakdown as never,
+              createdAt: date(slip.createdAt),
+            })),
+          });
+        }
+        // Employee documents are exported as metadata only (no blob),
+        // so import intentionally recreates NO document rows: a row
+        // without its file would be a broken download. The skipped
+        // metadata count is reported in the import result counts
+        // (employeeDocumentsSkipped) so the loss is visible, and the
+        // files must be re-uploaded in the new organization.
+        if (data.notifications.length > 0) {
+          await tx.notification.createMany({
+            data: data.notifications.map((n) => ({
+              id: newId(n.id as string),
+              organizationId,
+              type: n.type as string,
+              severity: n.severity as string,
+              entityType: (n.entityType as string | null) ?? null,
+              entityId:
+                typeof n.entityId === 'string' && remap.has(n.entityId)
+                  ? remap.get(n.entityId)
+                  : null,
+              // Alert dedupe keys/params embed entity ids; remap them so
+              // evaluation reconciles instead of duplicating alerts.
+              dedupeKey: (() => {
+                const key = n.dedupeKey as string;
+                const sep = key.lastIndexOf(':');
+                const suffix = sep >= 0 ? key.slice(sep + 1) : '';
+                return remap.has(suffix)
+                  ? `${key.slice(0, sep + 1)}${remap.get(suffix)}`
+                  : key;
+              })(),
+              params: (() => {
+                const params = { ...(n.params as Row) };
+                for (const field of [
+                  'productId',
+                  'invoiceId',
+                  'lotId',
+                  'customerId',
+                  'employeeId',
+                  'payrollRunId',
+                  'promoCodeId',
+                ]) {
+                  const value = params[field];
+                  if (typeof value === 'string' && remap.has(value)) {
+                    params[field] = remap.get(value);
+                  }
                 }
-              }
-              return params;
-            })() as never,
-            readAt: dateOrNull(n.readAt),
-            resolvedAt: dateOrNull(n.resolvedAt),
-            createdAt: date(n.createdAt),
-            updatedAt: date(n.updatedAt),
-          })),
-        });
-      }
-      if (data.auditEvents.length > 0) {
-        await tx.auditEvent.createMany({
-          data: data.auditEvents.map((e) => ({
-            id: newId(e.id as string),
-            organizationId,
-            actorId: null,
-            actorName: (e.actorName as string | null) ?? null,
-            action: e.action as string,
-            entity: e.entity as string,
-            entityId:
-              typeof e.entityId === 'string' && remap.has(e.entityId)
-                ? remap.get(e.entityId)
-                : null,
-            metadata: (e.metadata as never) ?? null,
-            createdAt: date(e.createdAt),
-          })),
-        });
-      }
+                return params;
+              })() as never,
+              readAt: dateOrNull(n.readAt),
+              resolvedAt: dateOrNull(n.resolvedAt),
+              createdAt: date(n.createdAt),
+              updatedAt: date(n.updatedAt),
+            })),
+          });
+        }
+        if (data.auditEvents.length > 0) {
+          await tx.auditEvent.createMany({
+            data: data.auditEvents.map((e) => ({
+              id: newId(e.id as string),
+              organizationId,
+              actorId: null,
+              actorName: (e.actorName as string | null) ?? null,
+              action: e.action as string,
+              entity: e.entity as string,
+              entityId:
+                typeof e.entityId === 'string' && remap.has(e.entityId)
+                  ? remap.get(e.entityId)
+                  : null,
+              metadata: (e.metadata as never) ?? null,
+              createdAt: date(e.createdAt),
+            })),
+          });
+        }
 
-      return { organizationId };
-    });
+        return { organizationId };
+      },
+      { timeout: 55_000 },
+    );
 
     const counts = {
       categories: data.categories.length,
@@ -2223,6 +2244,10 @@ export class BackupService {
       notifications: data.notifications.length,
       auditEvents: data.auditEvents.length,
     };
+    // Audit AFTER commit, without the import tx: each recordFor
+    // self-scopes to its own org (new org, then caller's org) —
+    // passing the new-org tx for the caller-org row would violate
+    // the RLS GUC.
     await this.audit.recordFor(
       auth,
       result.organizationId,

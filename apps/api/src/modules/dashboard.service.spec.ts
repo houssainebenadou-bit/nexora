@@ -8,6 +8,15 @@ import { DashboardService } from './dashboard.service';
 
 const ORG_ID = 'org-1';
 
+/** Fake PrismaService.withOrganization: runs fn with the fake itself
+ *  as the tx client, so delegate assertions keep working. */
+const scoped = <T extends object>(prisma: T) =>
+  Object.assign(prisma, {
+    withOrganization: jest.fn(
+      async (_org: string, fn: (tx: T) => Promise<unknown>) => fn(prisma),
+    ),
+  });
+
 function product(overrides: Record<string, unknown>) {
   return {
     id: 'p1',
@@ -29,7 +38,7 @@ function product(overrides: Record<string, unknown>) {
 describe('DashboardService.summary', () => {
   it('returns tenant-scoped totals, 14d buckets, categories and recents', async () => {
     const today = new Date();
-    const prisma = {
+    const prisma = scoped({
       product: {
         findMany: jest.fn().mockResolvedValue([
           product({
@@ -79,10 +88,17 @@ describe('DashboardService.summary', () => {
             },
           ]),
       },
-    };
+    });
     const service = new DashboardService(prisma as never);
     const summary = await service.summary(ORG_ID);
 
+    // One org-scoped transaction for the whole summary; alerts
+    // evaluation reuses it instead of nesting a second one.
+    expect(prisma.withOrganization).toHaveBeenCalledTimes(1);
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+    );
     expect(prisma.product.findMany.mock.calls[0][0].where).toEqual({
       organizationId: ORG_ID,
       archivedAt: null,
@@ -121,7 +137,7 @@ describe('DashboardService.summary', () => {
 
   it('margin30d is net of promo discount; totals.revenue (order.total) is not double-subtracted', async () => {
     const today = new Date();
-    const prisma = {
+    const prisma = scoped({
       product: { findMany: jest.fn().mockResolvedValue([]) },
       customer: { count: jest.fn().mockResolvedValue(1) },
       salesOrder: {
@@ -156,7 +172,7 @@ describe('DashboardService.summary', () => {
         ),
       },
       stockMovement: { findMany: jest.fn().mockResolvedValue([]) },
-    };
+    });
     const service = new DashboardService(prisma as never);
     const summary = await service.summary(ORG_ID);
     // Gross lines 1100 - 110 discount = 990; cost 450; margin 540.
@@ -172,7 +188,7 @@ describe('DashboardService.summary', () => {
   });
 
   it('handles an empty organization with zero-filled buckets', async () => {
-    const prisma = {
+    const prisma = scoped({
       product: { findMany: jest.fn().mockResolvedValue([]) },
       customer: { count: jest.fn().mockResolvedValue(0) },
       salesOrder: {
@@ -182,7 +198,7 @@ describe('DashboardService.summary', () => {
         findMany: jest.fn().mockResolvedValue([]),
       },
       stockMovement: { findMany: jest.fn().mockResolvedValue([]) },
-    };
+    });
     const service = new DashboardService(prisma as never);
     const summary = await service.summary(ORG_ID);
     expect(summary.totals).toEqual({

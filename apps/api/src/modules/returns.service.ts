@@ -3,7 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AlertsService } from './alerts.service';
 import { AuditService } from './audit.service';
 import {
@@ -287,21 +287,23 @@ export class CustomerReturnsService {
     organizationId: string,
     filters: { status?: CustomerReturnStatus; orderId?: string } = {},
   ) {
-    const rows = await this.prisma.customerReturn.findMany({
-      where: {
-        organizationId,
-        ...(filters.status ? { status: filters.status } : {}),
-        ...(filters.orderId ? { orderId: filters.orderId } : {}),
-      },
-      include: { items: true },
-      orderBy: [{ confirmedAt: 'desc' }, { createdAt: 'desc' }],
-      take: 200,
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const rows = await tx.customerReturn.findMany({
+        where: {
+          organizationId,
+          ...(filters.status ? { status: filters.status } : {}),
+          ...(filters.orderId ? { orderId: filters.orderId } : {}),
+        },
+        include: { items: true },
+        orderBy: [{ confirmedAt: 'desc' }, { createdAt: 'desc' }],
+        take: 200,
+      });
+      return this.withCredit(tx, organizationId, rows as never[]);
     });
-    return this.withCredit(organizationId, rows as never[]);
   }
 
-  private async findInOrg(organizationId: string, id: string) {
-    const row = await this.prisma.customerReturn.findFirst({
+  private async findInOrg(tx: TenantTx, organizationId: string, id: string) {
+    const row = await tx.customerReturn.findFirst({
       where: { id, organizationId },
       include: { items: true },
     });
@@ -310,43 +312,49 @@ export class CustomerReturnsService {
   }
 
   async get(organizationId: string, id: string) {
-    const row = await this.findInOrg(organizationId, id);
-    const [view] = await this.withCredit(organizationId, [row as never]);
-    return view;
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const row = await this.findInOrg(tx, organizationId, id);
+      const [view] = await this.withCredit(tx, organizationId, [row as never]);
+      return view;
+    });
   }
 
-  /** Attach the derived invoice-credit view (batched, no N+1). */
+  /**
+   * Attach the derived invoice-credit view (batched, no N+1) inside
+   * the caller's org-scoped transaction. Queries run sequentially:
+   * concurrent queries on one interactive-transaction client are not
+   * safe with connection_limit=1 pooling.
+   */
   private async withCredit(
+    tx: TenantTx,
     organizationId: string,
     rows: Record<string, unknown>[],
   ) {
     if (rows.length === 0) return [];
     const orderIds = [...new Set(rows.map((r) => r.orderId as string))];
-    const [invoices, confirmed] = await Promise.all([
-      this.prisma.invoice.findMany({
-        where: {
-          organizationId,
-          orderId: { in: orderIds },
-          status: { not: 'CANCELLED' },
-        },
-        orderBy: { issuedAt: 'desc' },
-        select: {
-          id: true,
-          orderId: true,
-          number: true,
-          status: true,
-          totalTtc: true,
-        },
-      }),
-      this.prisma.customerReturn.findMany({
-        where: {
-          organizationId,
-          orderId: { in: orderIds },
-          status: 'CONFIRMED',
-        },
-        select: { orderId: true, totalTtc: true },
-      }),
-    ]);
+    const invoices = await tx.invoice.findMany({
+      where: {
+        organizationId,
+        orderId: { in: orderIds },
+        status: { not: 'CANCELLED' },
+      },
+      orderBy: { issuedAt: 'desc' },
+      select: {
+        id: true,
+        orderId: true,
+        number: true,
+        status: true,
+        totalTtc: true,
+      },
+    });
+    const confirmed = await tx.customerReturn.findMany({
+      where: {
+        organizationId,
+        orderId: { in: orderIds },
+        status: 'CONFIRMED',
+      },
+      select: { orderId: true, totalTtc: true },
+    });
     const invoiceByOrder = new Map<string, (typeof invoices)[number]>();
     for (const invoice of invoices) {
       if (!invoiceByOrder.has(invoice.orderId)) {
@@ -388,6 +396,16 @@ export class CustomerReturnsService {
     });
   }
 
+  /** withCredit in its own org-scoped transaction (post-commit reads). */
+  private async withCreditScoped(
+    organizationId: string,
+    rows: Record<string, unknown>[],
+  ) {
+    return this.prisma.withOrganization(organizationId, (tx) =>
+      this.withCredit(tx, organizationId, rows),
+    );
+  }
+
   async create(auth: AuthContext, dto: CreateCustomerReturnDto) {
     // One retry: a concurrent first-return-of-the-year can race the
     // counter row creation (P2002) or serializable snapshot (P2034).
@@ -407,7 +425,8 @@ export class CustomerReturnsService {
 
   private async createOnce(auth: AuthContext, dto: CreateCustomerReturnDto) {
     const organizationId = auth.organizationId;
-    const created = await this.prisma.$transaction(
+    const created = await this.prisma.withOrganization(
+      organizationId,
       async (tx) => {
         const order = await tx.salesOrder.findFirst({
           where: { id: dto.orderId, organizationId },
@@ -772,24 +791,27 @@ export class CustomerReturnsService {
           })),
         });
 
+        await this.audit.recordFor(
+          auth,
+          organizationId,
+          'customer_return.create',
+          'customer_return',
+          ret.id,
+          {
+            number: ret.number,
+            orderId: dto.orderId,
+            totalTtc: moneyString(ret.totalTtc),
+          },
+          tx,
+        );
         return ret;
       },
       { isolationLevel: 'Serializable' },
     );
-    await this.audit.recordFor(
-      auth,
-      organizationId,
-      'customer_return.create',
-      'customer_return',
-      created.id,
-      {
-        number: created.number,
-        orderId: dto.orderId,
-        totalTtc: moneyString(created.totalTtc),
-      },
-    );
     this.alerts.scheduleEvaluate(organizationId);
-    const [view] = await this.withCredit(organizationId, [created as never]);
+    const [view] = await this.withCreditScoped(organizationId, [
+      created as never,
+    ]);
     return view;
   }
 
@@ -802,7 +824,7 @@ export class CustomerReturnsService {
    */
   async cancel(auth: AuthContext, id: string) {
     const organizationId = auth.organizationId;
-    const { ret, cancelled } = await this.prisma.$transaction(async (tx) => {
+    const { ret, cancelled } = await this.prisma.withOrganization(organizationId, async (tx) => {
       const existing = await tx.customerReturn.findFirst({
         where: { id, organizationId },
         include: { items: true },
@@ -901,26 +923,23 @@ export class CustomerReturnsService {
         })),
       });
 
-      return {
-        ret: await tx.customerReturn.findFirstOrThrow({
-          where: { id, organizationId },
-          include: { items: true },
-        }),
-        cancelled: true,
-      };
-    });
-    if (cancelled) {
+      const cancelledRet = await tx.customerReturn.findFirstOrThrow({
+        where: { id, organizationId },
+        include: { items: true },
+      });
       await this.audit.recordFor(
         auth,
         organizationId,
         'customer_return.cancel',
         'customer_return',
         id,
-        { number: ret.number, orderId: ret.orderId },
+        { number: cancelledRet.number, orderId: cancelledRet.orderId },
+        tx,
       );
-      this.alerts.scheduleEvaluate(organizationId);
-    }
-    const [view] = await this.withCredit(organizationId, [ret as never]);
+      return { ret: cancelledRet, cancelled: true };
+    });
+    if (cancelled) this.alerts.scheduleEvaluate(organizationId);
+    const [view] = await this.withCreditScoped(organizationId, [ret as never]);
     return view;
   }
 
@@ -932,8 +951,7 @@ export class CustomerReturnsService {
    * LEGACY/return lot. Insufficient lot quantity aborts the cancel.
    */
   private async reverseLots(
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    tx: any,
+    tx: TenantTx,
     input: {
       organizationId: string;
       productId: string;
@@ -992,8 +1010,16 @@ export class CustomerReturnsService {
   }
 
   async pdf(organizationId: string, id: string, locale: 'fr' | 'en' = 'fr') {
-    const row = await this.findInOrg(organizationId, id);
-    const [view] = await this.withCredit(organizationId, [row as never]);
+    const { row, view } = await this.prisma.withOrganization(
+      organizationId,
+      async (tx) => {
+        const found = await this.findInOrg(tx, organizationId, id);
+        const [creditView] = await this.withCredit(tx, organizationId, [
+          found as never,
+        ]);
+        return { row: found, view: creditView };
+      },
+    );
     const buffer = await generateCustomerReturnPdf(
       {
         number: row.number,

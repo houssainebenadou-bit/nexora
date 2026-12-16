@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AlertsService } from './alerts.service';
 import { AuditService } from './audit.service';
 import {
@@ -72,16 +72,20 @@ export class InvoicesService {
   ) {}
 
   async list(organizationId: string, status?: InvoiceStatus) {
-    const invoices = await this.prisma.invoice.findMany({
-      where: { organizationId, ...(status ? { status } : {}) },
-      orderBy: { issuedAt: 'desc' },
-      take: 200,
-    });
+    const invoices = await this.prisma.withOrganization(
+      organizationId,
+      async (tx) =>
+        tx.invoice.findMany({
+          where: { organizationId, ...(status ? { status } : {}) },
+          orderBy: { issuedAt: 'desc' },
+          take: 200,
+        }),
+    );
     return invoices.map((i) => invoiceView(i as never));
   }
 
-  private async findInOrg(organizationId: string, id: string) {
-    const invoice = await this.prisma.invoice.findFirst({
+  private async findInOrg(tx: TenantTx, organizationId: string, id: string) {
+    const invoice = await tx.invoice.findFirst({
       where: { id, organizationId },
     });
     if (!invoice) throw new NotFoundException('Invoice not found.');
@@ -89,7 +93,10 @@ export class InvoicesService {
   }
 
   async get(organizationId: string, id: string) {
-    return invoiceView((await this.findInOrg(organizationId, id)) as never);
+    const invoice = await this.prisma.withOrganization(organizationId, (tx) =>
+      this.findInOrg(tx, organizationId, id),
+    );
+    return invoiceView(invoice as never);
   }
 
   async create(auth: AuthContext, dto: CreateInvoiceDto) {
@@ -110,7 +117,8 @@ export class InvoicesService {
   }
 
   private async createOnce(auth: AuthContext, dto: CreateInvoiceDto) {
-    const invoice = await this.prisma.$transaction(
+    const invoice = await this.prisma.withOrganization(
+      auth.organizationId,
       async (tx) => {
         const order = await tx.salesOrder.findFirst({
           where: { id: dto.orderId, organizationId: auth.organizationId },
@@ -238,7 +246,7 @@ export class InvoicesService {
         });
         const number = `FAC-${year}-${String(counter.lastNumber).padStart(4, '0')}`;
 
-        return tx.invoice.create({
+        const created = await tx.invoice.create({
           data: {
             organizationId: auth.organizationId,
             orderId: order.id,
@@ -273,61 +281,93 @@ export class InvoicesService {
             lines: lines as never,
           },
         });
+        await this.audit.recordFor(auth, auth.organizationId, 'invoice.issue', 'invoice', created.id, {
+          number: created.number,
+          orderId: dto.orderId,
+          totalTtc: moneyString(created.totalTtc),
+        }, tx);
+        return created;
       },
       { isolationLevel: 'Serializable' },
     );
-    await this.audit.recordFor(auth, auth.organizationId, 'invoice.issue', 'invoice', invoice.id, {
-      number: invoice.number,
-      orderId: dto.orderId,
-      totalTtc: moneyString(invoice.totalTtc),
-    });
     this.alerts.scheduleEvaluate(auth.organizationId);
     return invoiceView(invoice as never);
   }
 
   /** Mark paid (operational: invoices:create). Idempotent when PAID. */
   async pay(auth: AuthContext, id: string) {
-    const existing = await this.findInOrg(auth.organizationId, id);
-    if (existing.status === 'PAID') return invoiceView(existing as never);
-    if (existing.status === 'CANCELLED') {
-      throw new BadRequestException('A cancelled invoice cannot be paid.');
-    }
-    const { count } = await this.prisma.invoice.updateMany({
-      where: { id, organizationId: auth.organizationId, status: 'ISSUED' },
-      data: { status: 'PAID', paidAt: new Date() },
-    });
-    if (count === 0) {
-      return invoiceView(
-        (await this.findInOrg(auth.organizationId, id)) as never,
-      );
-    }
-    await this.audit.recordFor(auth, auth.organizationId, 'invoice.pay', 'invoice', id, {
-      number: existing.number,
-    });
-    this.alerts.scheduleEvaluate(auth.organizationId);
-    return this.get(auth.organizationId, id);
+    const { view, paid } = await this.prisma.withOrganization(
+      auth.organizationId,
+      async (tx) => {
+        const existing = await this.findInOrg(tx, auth.organizationId, id);
+        if (existing.status === 'PAID') {
+          return { view: invoiceView(existing as never), paid: false };
+        }
+        if (existing.status === 'CANCELLED') {
+          throw new BadRequestException('A cancelled invoice cannot be paid.');
+        }
+        const { count } = await tx.invoice.updateMany({
+          where: { id, organizationId: auth.organizationId, status: 'ISSUED' },
+          data: { status: 'PAID', paidAt: new Date() },
+        });
+        if (count === 0) {
+          return {
+            view: invoiceView(
+              (await this.findInOrg(tx, auth.organizationId, id)) as never,
+            ),
+            paid: false,
+          };
+        }
+        await this.audit.recordFor(auth, auth.organizationId, 'invoice.pay', 'invoice', id, {
+          number: existing.number,
+        }, tx);
+        return {
+          view: invoiceView(
+            (await this.findInOrg(tx, auth.organizationId, id)) as never,
+          ),
+          paid: true,
+        };
+      },
+    );
+    if (paid) this.alerts.scheduleEvaluate(auth.organizationId);
+    return view;
   }
 
   /** Cancel (invoices:cancel, ADMIN+). Paid invoices are final. */
   async cancel(auth: AuthContext, id: string) {
-    const existing = await this.findInOrg(auth.organizationId, id);
-    if (existing.status === 'CANCELLED') return invoiceView(existing as never);
-    if (existing.status === 'PAID') {
-      throw new BadRequestException('A paid invoice cannot be cancelled.');
-    }
-    await this.prisma.invoice.updateMany({
-      where: { id, organizationId: auth.organizationId, status: 'ISSUED' },
-      data: { status: 'CANCELLED' },
-    });
-    await this.audit.recordFor(auth, auth.organizationId, 'invoice.cancel', 'invoice', id, {
-      number: existing.number,
-    });
-    this.alerts.scheduleEvaluate(auth.organizationId);
-    return this.get(auth.organizationId, id);
+    const { view, cancelled } = await this.prisma.withOrganization(
+      auth.organizationId,
+      async (tx) => {
+        const existing = await this.findInOrg(tx, auth.organizationId, id);
+        if (existing.status === 'CANCELLED') {
+          return { view: invoiceView(existing as never), cancelled: false };
+        }
+        if (existing.status === 'PAID') {
+          throw new BadRequestException('A paid invoice cannot be cancelled.');
+        }
+        await tx.invoice.updateMany({
+          where: { id, organizationId: auth.organizationId, status: 'ISSUED' },
+          data: { status: 'CANCELLED' },
+        });
+        await this.audit.recordFor(auth, auth.organizationId, 'invoice.cancel', 'invoice', id, {
+          number: existing.number,
+        }, tx);
+        return {
+          view: invoiceView(
+            (await this.findInOrg(tx, auth.organizationId, id)) as never,
+          ),
+          cancelled: true,
+        };
+      },
+    );
+    if (cancelled) this.alerts.scheduleEvaluate(auth.organizationId);
+    return view;
   }
 
   async pdf(organizationId: string, id: string, locale: 'fr' | 'en' = 'fr') {
-    const invoice = await this.findInOrg(organizationId, id);
+    const invoice = await this.prisma.withOrganization(organizationId, (tx) =>
+      this.findInOrg(tx, organizationId, id),
+    );
     const buffer = await generateInvoicePdf(
       {
         number: invoice.number,

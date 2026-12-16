@@ -35,8 +35,13 @@ function makePrisma() {
     membership: { findMany: jest.fn() },
     auditEvent: { findMany: jest.fn().mockResolvedValue([]) },
     $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+    // Identity path must stay unscoped (cross-org own data): if the
+    // service ever scopes to the current org, this blows up.
+    withOrganization: jest.fn(async () => {
+      throw new Error('account paths must not scope to one org');
+    }),
   };
-  const audit = { record: jest.fn().mockResolvedValue(undefined) };
+  const audit = { record: jest.fn().mockResolvedValue(undefined), recordScoped: jest.fn().mockResolvedValue(undefined) };
   const service = new AccountService(prisma as never, audit as never);
   return { service, prisma, tx, audit };
 }
@@ -107,6 +112,7 @@ describe('AccountService.exportData', () => {
     expect(serialized).not.toContain(user.passwordHash);
     expect(serialized).not.toContain('tokenHash');
     expect(serialized).not.toContain('refreshToken');
+    expect(prisma.withOrganization).not.toHaveBeenCalled();
     // Audit export is scoped to the actor.
     expect(prisma.auditEvent.findMany.mock.calls[0][0].where).toEqual({
       actorId: 'user-1',
@@ -185,10 +191,10 @@ describe('AccountService.deleteAccount', () => {
       leftOrganizations: ['org-b'],
     });
 
+    expect(prisma.withOrganization).not.toHaveBeenCalled();
     // Audit recorded for both orgs before the transaction ran.
-    expect(audit.record).toHaveBeenCalledTimes(2);
-    expect(audit.record).toHaveBeenCalledWith(
-      prisma,
+    expect(audit.recordScoped).toHaveBeenCalledTimes(2);
+    expect(audit.recordScoped).toHaveBeenCalledWith(
       expect.objectContaining({
         orgId: 'org-b',
         action: 'account.deleted',
@@ -196,7 +202,7 @@ describe('AccountService.deleteAccount', () => {
       }),
     );
     expect(
-      (audit.record as jest.Mock).mock.invocationCallOrder[0],
+      (audit.recordScoped as jest.Mock).mock.invocationCallOrder[0],
     ).toBeLessThan(
       (prisma.$transaction as jest.Mock).mock.invocationCallOrder[0],
     );

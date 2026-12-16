@@ -1,5 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AuditService } from './audit.service';
 import { AuthContext, moneyNumber } from './common';
 import { CreateSupplierDto, UpdateSupplierDto } from './suppliers.dto';
@@ -28,11 +28,12 @@ export class SuppliersService {
 
   /** Attach purchaseOrderCount / totalPurchased (non-cancelled POs). */
   private async withStats<T extends { id: string }>(
+    tx: TenantTx,
     organizationId: string,
     suppliers: T[],
   ) {
     if (suppliers.length === 0) return [];
-    const grouped = await this.prisma.purchaseOrder.groupBy({
+    const grouped = await tx.purchaseOrder.groupBy({
       by: ['supplierId'],
       where: {
         organizationId,
@@ -60,23 +61,25 @@ export class SuppliersService {
 
   async list(organizationId: string, search?: string, includeArchived = false) {
     const term = search?.trim();
-    const suppliers = await this.prisma.supplier.findMany({
-      where: {
-        organizationId,
-        ...(includeArchived ? {} : { archivedAt: null }),
-        ...(term
-          ? {
-              OR: [
-                { name: { contains: term, mode: 'insensitive' as const } },
-                { email: { contains: term, mode: 'insensitive' as const } },
-                { phone: { contains: term, mode: 'insensitive' as const } },
-              ],
-            }
-          : {}),
-      },
-      orderBy: { createdAt: 'desc' },
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const suppliers = await tx.supplier.findMany({
+        where: {
+          organizationId,
+          ...(includeArchived ? {} : { archivedAt: null }),
+          ...(term
+            ? {
+                OR: [
+                  { name: { contains: term, mode: 'insensitive' as const } },
+                  { email: { contains: term, mode: 'insensitive' as const } },
+                  { phone: { contains: term, mode: 'insensitive' as const } },
+                ],
+              }
+            : {}),
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      return this.withStats(tx, organizationId, suppliers);
     });
-    return this.withStats(organizationId, suppliers);
   }
 
   async create(
@@ -84,24 +87,36 @@ export class SuppliersService {
     dto: CreateSupplierDto,
     auth?: AuthContext,
   ) {
-    const supplier = await this.prisma.supplier.create({
-      data: {
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const supplier = await tx.supplier.create({
+        data: {
+          organizationId,
+          name: dto.name,
+          email: dto.email ?? null,
+          phone: dto.phone ?? null,
+          address: dto.address ?? null,
+          ice: dto.ice ?? null,
+        },
+      });
+      await this.audit.recordFor(
+        auth,
         organizationId,
-        name: dto.name,
-        email: dto.email ?? null,
-        phone: dto.phone ?? null,
-        address: dto.address ?? null,
-        ice: dto.ice ?? null,
-      },
+        'supplier.create',
+        'supplier',
+        supplier.id,
+        { name: supplier.name },
+        tx,
+      );
+      return {
+        ...supplierView(supplier as never),
+        purchaseOrderCount: 0,
+        totalPurchased: 0,
+      };
     });
-    await this.audit.recordFor(auth, organizationId, 'supplier.create', 'supplier', supplier.id, {
-      name: supplier.name,
-    });
-    return { ...supplierView(supplier as never), purchaseOrderCount: 0, totalPurchased: 0 };
   }
 
-  private async findInOrg(organizationId: string, id: string) {
-    const supplier = await this.prisma.supplier.findFirst({
+  private async findInOrg(tx: TenantTx, organizationId: string, id: string) {
+    const supplier = await tx.supplier.findFirst({
       where: { id, organizationId },
     });
     if (!supplier) throw new NotFoundException('Supplier not found.');
@@ -114,22 +129,30 @@ export class SuppliersService {
     dto: UpdateSupplierDto,
     auth?: AuthContext,
   ) {
-    await this.findInOrg(organizationId, id);
     const data: Record<string, unknown> = {};
     if (dto.name !== undefined) data.name = dto.name;
     if (dto.email !== undefined) data.email = dto.email;
     if (dto.phone !== undefined) data.phone = dto.phone;
     if (dto.address !== undefined) data.address = dto.address;
     if (dto.ice !== undefined) data.ice = dto.ice;
-    const supplier = await this.prisma.supplier.update({
-      where: { id },
-      data,
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      await this.findInOrg(tx, organizationId, id);
+      const supplier = await tx.supplier.update({
+        where: { id },
+        data,
+      });
+      await this.audit.recordFor(
+        auth,
+        organizationId,
+        'supplier.update',
+        'supplier',
+        id,
+        { fields: Object.keys(data) },
+        tx,
+      );
+      const [withStats] = await this.withStats(tx, organizationId, [supplier]);
+      return withStats;
     });
-    await this.audit.recordFor(auth, organizationId, 'supplier.update', 'supplier', id, {
-      fields: Object.keys(data),
-    });
-    const [withStats] = await this.withStats(organizationId, [supplier]);
-    return withStats;
   }
 
   /**
@@ -137,32 +160,52 @@ export class SuppliersService {
    * supplierName snapshot, so history is unaffected.
    */
   async archive(organizationId: string, id: string, auth?: AuthContext) {
-    const existing = await this.findInOrg(organizationId, id);
-    const supplier = existing.archivedAt
-      ? existing
-      : await this.prisma.supplier.update({
-          where: { id },
-          data: { archivedAt: new Date() },
-        });
-    if (!existing.archivedAt) {
-      await this.audit.recordFor(auth, organizationId, 'supplier.archive', 'supplier', id);
-    }
-    const [withStats] = await this.withStats(organizationId, [supplier]);
-    return withStats;
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const existing = await this.findInOrg(tx, organizationId, id);
+      const supplier = existing.archivedAt
+        ? existing
+        : await tx.supplier.update({
+            where: { id },
+            data: { archivedAt: new Date() },
+          });
+      if (!existing.archivedAt) {
+        await this.audit.recordFor(
+          auth,
+          organizationId,
+          'supplier.archive',
+          'supplier',
+          id,
+          null,
+          tx,
+        );
+      }
+      const [withStats] = await this.withStats(tx, organizationId, [supplier]);
+      return withStats;
+    });
   }
 
   async restore(organizationId: string, id: string, auth?: AuthContext) {
-    const existing = await this.findInOrg(organizationId, id);
-    const supplier = existing.archivedAt
-      ? await this.prisma.supplier.update({
-          where: { id },
-          data: { archivedAt: null },
-        })
-      : existing;
-    if (existing.archivedAt) {
-      await this.audit.recordFor(auth, organizationId, 'supplier.restore', 'supplier', id);
-    }
-    const [withStats] = await this.withStats(organizationId, [supplier]);
-    return withStats;
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const existing = await this.findInOrg(tx, organizationId, id);
+      const supplier = existing.archivedAt
+        ? await tx.supplier.update({
+            where: { id },
+            data: { archivedAt: null },
+          })
+        : existing;
+      if (existing.archivedAt) {
+        await this.audit.recordFor(
+          auth,
+          organizationId,
+          'supplier.restore',
+          'supplier',
+          id,
+          null,
+          tx,
+        );
+      }
+      const [withStats] = await this.withStats(tx, organizationId, [supplier]);
+      return withStats;
+    });
   }
 }

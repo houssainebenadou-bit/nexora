@@ -10,6 +10,15 @@ import { ExpensesService, parsePeriodEnd } from './expenses.service';
 
 const member: AuthContext = { userId: 'user-1', organizationId: 'org-1', role: 'MEMBER' };
 
+/** Fake PrismaService.withOrganization: runs fn with the fake itself
+ *  as the tx client, so delegate assertions keep working. */
+const scoped = <T extends object>(prisma: T) =>
+  Object.assign(prisma, {
+    withOrganization: jest.fn(
+      async (_org: string, fn: (tx: T) => Promise<unknown>) => fn(prisma),
+    ),
+  });
+
 const expenseRow = (o: Record<string, unknown> = {}) => ({
   id: 'exp-1',
   organizationId: 'org-1',
@@ -28,7 +37,7 @@ const expenseRow = (o: Record<string, unknown> = {}) => ({
 });
 
 function make() {
-  const prisma = {
+  const prisma = scoped({
     expense: {
       findMany: jest.fn().mockResolvedValue([]),
       findFirst: jest.fn(),
@@ -41,7 +50,7 @@ function make() {
     invoice: { findMany: jest.fn().mockResolvedValue([]) },
     salesOrder: { findMany: jest.fn().mockResolvedValue([]) },
     purchaseReceipt: { findMany: jest.fn().mockResolvedValue([]) },
-  };
+  });
   return { service: new ExpensesService(prisma as never), prisma };
 }
 
@@ -73,6 +82,10 @@ describe('ExpensesService CRUD', () => {
       supplierId: 'sup-1',
     });
     expect(created.amount).toBe('860.50');
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      'org-1',
+      expect.any(Function),
+    );
     expect(prisma.supplier.findFirst).toHaveBeenCalledWith({
       where: { id: 'sup-1', organizationId: 'org-1' },
       select: { id: true },

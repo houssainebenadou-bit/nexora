@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AlertsService } from './alerts.service';
 import { AuditService } from './audit.service';
 import { AuthContext, moneyNumber, moneyString } from './common';
@@ -63,22 +63,32 @@ export class PurchasesService {
   ) {}
 
   async list(organizationId: string, status?: PurchaseOrderStatus) {
-    const orders = await this.prisma.purchaseOrder.findMany({
-      where: { organizationId, ...(status ? { status } : {}) },
-      include: { items: true },
-      orderBy: { createdAt: 'desc' },
-      take: 200,
-    });
+    const orders = await this.prisma.withOrganization(
+      organizationId,
+      async (tx) =>
+        tx.purchaseOrder.findMany({
+          where: { organizationId, ...(status ? { status } : {}) },
+          include: { items: true },
+          orderBy: { createdAt: 'desc' },
+          take: 200,
+        }),
+    );
     return orders.map((o) => purchaseOrderView(o as never));
   }
 
-  async get(organizationId: string, id: string) {
-    const order = await this.prisma.purchaseOrder.findFirst({
+  private async getInTx(tx: TenantTx, organizationId: string, id: string) {
+    const order = await tx.purchaseOrder.findFirst({
       where: { id, organizationId },
       include: { items: true },
     });
     if (!order) throw new NotFoundException('Purchase order not found.');
     return purchaseOrderView(order as never);
+  }
+
+  async get(organizationId: string, id: string) {
+    return this.prisma.withOrganization(organizationId, (tx) =>
+      this.getInTx(tx, organizationId, id),
+    );
   }
 
   private async assertSupplier(
@@ -152,7 +162,7 @@ export class PurchasesService {
   }
 
   async create(auth: AuthContext, dto: CreatePurchaseOrderDto) {
-    const order = await this.prisma.$transaction(async (tx) => {
+    const order = await this.prisma.withOrganization(auth.organizationId, async (tx) => {
       const supplier = await this.assertSupplier(
         tx,
         auth.organizationId,
@@ -163,7 +173,7 @@ export class PurchasesService {
         auth.organizationId,
         dto.items,
       );
-      return tx.purchaseOrder.create({
+      const created = await tx.purchaseOrder.create({
         data: {
           organizationId: auth.organizationId,
           supplierId: supplier.id,
@@ -175,10 +185,11 @@ export class PurchasesService {
         },
         include: { items: true },
       });
-    });
-    await this.audit.recordFor(auth, auth.organizationId, 'purchase.create', 'purchase_order', order.id, {
-      supplierId: dto.supplierId,
-      total: moneyString(order.total),
+      await this.audit.recordFor(auth, auth.organizationId, 'purchase.create', 'purchase_order', created.id, {
+        supplierId: dto.supplierId,
+        total: moneyString(created.total),
+      }, tx);
+      return created;
     });
     this.alerts.scheduleEvaluate(auth.organizationId);
     return purchaseOrderView(order as never);
@@ -186,7 +197,7 @@ export class PurchasesService {
 
   /** Only DRAFT orders can be edited. */
   async update(auth: AuthContext, id: string, dto: UpdatePurchaseOrderDto) {
-    const order = await this.prisma.$transaction(async (tx) => {
+    const order = await this.prisma.withOrganization(auth.organizationId, async (tx) => {
       const existing = await tx.purchaseOrder.findFirst({
         where: { id, organizationId: auth.organizationId },
         include: { items: true },
@@ -224,17 +235,28 @@ export class PurchasesService {
       if (Object.keys(data).length > 0) {
         await tx.purchaseOrder.update({ where: { id }, data });
       }
-      return tx.purchaseOrder.findFirstOrThrow({
+      const updated = await tx.purchaseOrder.findFirstOrThrow({
         where: { id, organizationId: auth.organizationId },
         include: { items: true },
       });
+      await this.audit.recordFor(
+        auth,
+        auth.organizationId,
+        'purchase.update',
+        'purchase_order',
+        id,
+        null,
+        tx,
+      );
+      return updated;
     });
-    await this.audit.recordFor(auth, auth.organizationId, 'purchase.update', 'purchase_order', id);
     this.alerts.scheduleEvaluate(auth.organizationId);
     return purchaseOrderView(order as never);
   }
 
-  private async transition(
+  /** State transition inside the caller's org-scoped transaction. */
+  private async transitionInTx(
+    tx: TenantTx,
     auth: AuthContext,
     id: string,
     from: PurchaseOrderStatus[],
@@ -242,7 +264,7 @@ export class PurchasesService {
     action: string,
     extraData: Record<string, unknown> = {},
   ) {
-    const existing = await this.prisma.purchaseOrder.findFirst({
+    const existing = await tx.purchaseOrder.findFirst({
       where: { id, organizationId: auth.organizationId },
       include: { items: true },
     });
@@ -252,7 +274,7 @@ export class PurchasesService {
         `Purchase order is ${existing.status}; this action requires ${from.join(' or ')}.`,
       );
     }
-    const { count } = await this.prisma.purchaseOrder.updateMany({
+    const { count } = await tx.purchaseOrder.updateMany({
       where: { id, organizationId: auth.organizationId, status: existing.status },
       data: { status: to, ...extraData },
     });
@@ -264,57 +286,81 @@ export class PurchasesService {
     await this.audit.recordFor(auth, auth.organizationId, action, 'purchase_order', id, {
       from: existing.status,
       to,
-    });
-    this.alerts.scheduleEvaluate(auth.organizationId);
-    return this.get(auth.organizationId, id);
+    }, tx);
+    return this.getInTx(tx, auth.organizationId, id);
   }
 
-  submit(auth: AuthContext, id: string) {
-    return this.transition(auth, id, ['DRAFT'], 'PENDING_APPROVAL', 'purchase.submit');
+  async submit(auth: AuthContext, id: string) {
+    const view = await this.prisma.withOrganization(
+      auth.organizationId,
+      (tx) =>
+        this.transitionInTx(tx, auth, id, ['DRAFT'], 'PENDING_APPROVAL', 'purchase.submit'),
+    );
+    this.alerts.scheduleEvaluate(auth.organizationId);
+    return view;
   }
 
   async approve(auth: AuthContext, id: string) {
-    const existing = await this.prisma.purchaseOrder.findFirst({
-      where: { id, organizationId: auth.organizationId },
-      select: { id: true, status: true, createdById: true },
-    });
-    if (!existing) throw new NotFoundException('Purchase order not found.');
-    if (existing.status !== 'PENDING_APPROVAL') {
-      throw new BadRequestException(
-        `Purchase order is ${existing.status}; only PENDING_APPROVAL orders can be approved.`,
-      );
-    }
-    if (existing.createdById === auth.userId && auth.role !== 'OWNER') {
-      throw new ForbiddenException(
-        'You cannot approve your own purchase order; another approver is required.',
-      );
-    }
-    return this.transition(auth, id, ['PENDING_APPROVAL'], 'APPROVED', 'purchase.approve', {
-      approvedById: auth.userId,
-    });
+    const view = await this.prisma.withOrganization(
+      auth.organizationId,
+      async (tx) => {
+        const existing = await tx.purchaseOrder.findFirst({
+          where: { id, organizationId: auth.organizationId },
+          select: { id: true, status: true, createdById: true },
+        });
+        if (!existing) throw new NotFoundException('Purchase order not found.');
+        if (existing.status !== 'PENDING_APPROVAL') {
+          throw new BadRequestException(
+            `Purchase order is ${existing.status}; only PENDING_APPROVAL orders can be approved.`,
+          );
+        }
+        if (existing.createdById === auth.userId && auth.role !== 'OWNER') {
+          throw new ForbiddenException(
+            'You cannot approve your own purchase order; another approver is required.',
+          );
+        }
+        return this.transitionInTx(tx, auth, id, ['PENDING_APPROVAL'], 'APPROVED', 'purchase.approve', {
+          approvedById: auth.userId,
+        });
+      },
+    );
+    this.alerts.scheduleEvaluate(auth.organizationId);
+    return view;
   }
 
   async cancel(auth: AuthContext, id: string) {
-    const existing = await this.prisma.purchaseOrder.findFirst({
-      where: { id, organizationId: auth.organizationId },
-      include: { items: true },
-    });
-    if (!existing) throw new NotFoundException('Purchase order not found.');
-    if (existing.status === 'CANCELLED') {
-      return purchaseOrderView(existing as never);
-    }
-    if (existing.items.some((item) => item.receivedQty > 0)) {
-      throw new BadRequestException(
-        'Cannot cancel a purchase order that has already received stock.',
-      );
-    }
-    return this.transition(
-      auth,
-      id,
-      ['DRAFT', 'PENDING_APPROVAL', 'APPROVED'],
-      'CANCELLED',
-      'purchase.cancel',
+    const { view, transitioned } = await this.prisma.withOrganization(
+      auth.organizationId,
+      async (tx) => {
+        const existing = await tx.purchaseOrder.findFirst({
+          where: { id, organizationId: auth.organizationId },
+          include: { items: true },
+        });
+        if (!existing) throw new NotFoundException('Purchase order not found.');
+        if (existing.status === 'CANCELLED') {
+          return {
+            view: purchaseOrderView(existing as never),
+            transitioned: false,
+          };
+        }
+        if (existing.items.some((item) => item.receivedQty > 0)) {
+          throw new BadRequestException(
+            'Cannot cancel a purchase order that has already received stock.',
+          );
+        }
+        const view = await this.transitionInTx(
+          tx,
+          auth,
+          id,
+          ['DRAFT', 'PENDING_APPROVAL', 'APPROVED'],
+          'CANCELLED',
+          'purchase.cancel',
+        );
+        return { view, transitioned: true };
+      },
     );
+    if (transitioned) this.alerts.scheduleEvaluate(auth.organizationId);
+    return view;
   }
 
   /**
@@ -324,7 +370,7 @@ export class PurchasesService {
    * computed in integer cents.
    */
   async receive(auth: AuthContext, id: string, dto: ReceivePurchaseOrderDto) {
-    const order = await this.prisma.$transaction(async (tx) => {
+    const order = await this.prisma.withOrganization(auth.organizationId, async (tx) => {
       const existing = await tx.purchaseOrder.findFirst({
         where: { id, organizationId: auth.organizationId },
         include: { items: true },
@@ -462,14 +508,15 @@ export class PurchasesService {
         },
       });
 
-      return tx.purchaseOrder.findFirstOrThrow({
+      const received = await tx.purchaseOrder.findFirstOrThrow({
         where: { id, organizationId: auth.organizationId },
         include: { items: true },
       });
-    });
-    await this.audit.recordFor(auth, auth.organizationId, 'purchase.receive', 'purchase_order', id, {
-      lines: dto.lines.length,
-      status: order.status,
+      await this.audit.recordFor(auth, auth.organizationId, 'purchase.receive', 'purchase_order', id, {
+        lines: dto.lines.length,
+        status: received.status,
+      }, tx);
+      return received;
     });
     this.alerts.scheduleEvaluate(auth.organizationId);
     return purchaseOrderView(order as never);

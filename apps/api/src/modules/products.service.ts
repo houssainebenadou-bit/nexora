@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AlertsService } from './alerts.service';
 import { AuditService } from './audit.service';
 import { AuthContext, isUniqueConstraintError, moneyString } from './common';
@@ -88,16 +88,20 @@ export class ProductsService {
     private readonly alerts: AlertsService = new AlertsService(prisma),
   ) {}
 
-  private async assertCategoryInOrg(organizationId: string, categoryId: string) {
-    const category = await this.prisma.category.findFirst({
+  private async assertCategoryInOrg(
+    tx: TenantTx,
+    organizationId: string,
+    categoryId: string,
+  ) {
+    const category = await tx.category.findFirst({
       where: { id: categoryId, organizationId },
       select: { id: true },
     });
     if (!category) throw new NotFoundException('Category not found.');
   }
 
-  private async findInOrg(organizationId: string, id: string) {
-    const product = await this.prisma.product.findFirst({
+  private async findInOrg(tx: TenantTx, organizationId: string, id: string) {
+    const product = await tx.product.findFirst({
       where: { id, organizationId },
       include: PRODUCT_INCLUDE,
     });
@@ -107,28 +111,33 @@ export class ProductsService {
 
   async list(organizationId: string, search?: string, categoryId?: string, includeArchived = false) {
     const term = search?.trim();
-    const products = await this.prisma.product.findMany({
-      where: {
-        organizationId,
-        ...(includeArchived ? {} : { archivedAt: null }),
-        ...(categoryId ? { categoryId } : {}),
-        ...(term
-          ? {
-              OR: [
-                { name: { contains: term, mode: 'insensitive' as const } },
-                { sku: { contains: term, mode: 'insensitive' as const } },
-              ],
-            }
-          : {}),
-      },
-      include: PRODUCT_INCLUDE,
-      orderBy: { createdAt: 'desc' },
-    });
+    const products = await this.prisma.withOrganization(organizationId, (tx) =>
+      tx.product.findMany({
+        where: {
+          organizationId,
+          ...(includeArchived ? {} : { archivedAt: null }),
+          ...(categoryId ? { categoryId } : {}),
+          ...(term
+            ? {
+                OR: [
+                  { name: { contains: term, mode: 'insensitive' as const } },
+                  { sku: { contains: term, mode: 'insensitive' as const } },
+                ],
+              }
+            : {}),
+        },
+        include: PRODUCT_INCLUDE,
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
     return products.map((p) => productView(p as never));
   }
 
   async get(organizationId: string, id: string) {
-    return productView((await this.findInOrg(organizationId, id)) as never);
+    const product = await this.prisma.withOrganization(organizationId, (tx) =>
+      this.findInOrg(tx, organizationId, id),
+    );
+    return productView(product as never);
   }
 
   async create(
@@ -136,12 +145,12 @@ export class ProductsService {
     dto: CreateProductDto,
     auth?: AuthContext,
   ) {
-    if (dto.categoryId) {
-      await this.assertCategoryInOrg(organizationId, dto.categoryId);
-    }
     const initialStock = dto.initialStock ?? 0;
     try {
-      const product = await this.prisma.$transaction(async (tx) => {
+      const product = await this.prisma.withOrganization(organizationId, async (tx) => {
+        if (dto.categoryId) {
+          await this.assertCategoryInOrg(tx, organizationId, dto.categoryId);
+        }
         const warehouse = await resolveWarehouse(
           tx,
           organizationId,
@@ -196,14 +205,20 @@ export class ProductsService {
             });
           }
         }
-        return tx.product.findUniqueOrThrow({
+        const full = await tx.product.findUniqueOrThrow({
           where: { id: created.id },
           include: PRODUCT_INCLUDE,
         });
-      });
-      await this.audit.recordFor(auth, organizationId, 'product.create', 'product', product.id, {
-        sku: dto.sku,
-        initialStock,
+        await this.audit.recordFor(
+          auth,
+          organizationId,
+          'product.create',
+          'product',
+          full.id,
+          { sku: dto.sku, initialStock },
+          tx,
+        );
+        return full;
       });
       this.alerts.scheduleEvaluate(organizationId);
       return productView(product as never);
@@ -223,10 +238,6 @@ export class ProductsService {
     dto: UpdateProductDto,
     auth?: AuthContext,
   ) {
-    const existing = await this.findInOrg(organizationId, id);
-    if (dto.categoryId) {
-      await this.assertCategoryInOrg(organizationId, dto.categoryId);
-    }
     const data: Record<string, unknown> = {};
     if (dto.name !== undefined) data.name = dto.name;
     if (dto.sku !== undefined) data.sku = dto.sku;
@@ -235,62 +246,67 @@ export class ProductsService {
     if (dto.taxRate !== undefined) data.taxRate = dto.taxRate;
     if (dto.reorderLevel !== undefined) data.reorderLevel = dto.reorderLevel;
     if (dto.categoryId !== undefined) data.categoryId = dto.categoryId;
-    const trackLotsChange =
-      dto.trackLots !== undefined &&
-      dto.trackLots !== Boolean(
-        (existing as { trackLots?: boolean }).trackLots,
-      )
-        ? dto.trackLots
-        : undefined;
     if (dto.trackLots !== undefined) data.trackLots = dto.trackLots;
     try {
-      const product =
-        trackLotsChange === undefined
-          ? await this.prisma.product.update({
-              where: { id },
-              data,
-              include: PRODUCT_INCLUDE,
-            })
-          : await this.prisma.$transaction(async (tx) => {
-              if (trackLotsChange === false) {
-                // Disabling is blocked while expiry-dated lots still
-                // hold stock: dropping them would silently lose the
-                // expiry information. Sell/adjust them to zero first.
-                // No-expiry (LEGACY) lots are removed with the flag.
-                const expiryLots = await tx.lot.findMany({
-                  where: {
-                    organizationId,
-                    productId: id,
-                    expiryDate: { not: null },
-                    quantity: { gt: 0 },
-                  },
-                  select: { id: true, lotNumber: true, quantity: true },
-                });
-                if (expiryLots.length > 0) {
-                  throw new BadRequestException(
-                    'Cannot disable lot tracking while lots with an expiry date still hold stock. ' +
-                      'Sell or adjust those lots to zero first.',
-                  );
-                }
-                await tx.lot.deleteMany({
-                  where: { organizationId, productId: id },
-                });
-              }
-              const updated = await tx.product.update({
-                where: { id },
-                data,
-                include: PRODUCT_INCLUDE,
-              });
-              if (trackLotsChange === true) {
-                // Existing stock becomes LEGACY lots (no expiry), one
-                // per warehouse level, so the lot invariant holds.
-                await ensureLotsCoverLevels(tx, organizationId, id);
-              }
-              return updated;
+      const product = await this.prisma.withOrganization(
+        organizationId,
+        async (tx) => {
+          const existing = await this.findInOrg(tx, organizationId, id);
+          if (dto.categoryId) {
+            await this.assertCategoryInOrg(tx, organizationId, dto.categoryId);
+          }
+          const trackLotsChange =
+            dto.trackLots !== undefined &&
+            dto.trackLots !==
+              Boolean((existing as { trackLots?: boolean }).trackLots)
+              ? dto.trackLots
+              : undefined;
+          if (trackLotsChange === false) {
+            // Disabling is blocked while expiry-dated lots still
+            // hold stock: dropping them would silently lose the
+            // expiry information. Sell/adjust them to zero first.
+            // No-expiry (LEGACY) lots are removed with the flag.
+            const expiryLots = await tx.lot.findMany({
+              where: {
+                organizationId,
+                productId: id,
+                expiryDate: { not: null },
+                quantity: { gt: 0 },
+              },
+              select: { id: true, lotNumber: true, quantity: true },
             });
-      await this.audit.recordFor(auth, organizationId, 'product.update', 'product', id, {
-        fields: Object.keys(data),
-      });
+            if (expiryLots.length > 0) {
+              throw new BadRequestException(
+                'Cannot disable lot tracking while lots with an expiry date still hold stock. ' +
+                  'Sell or adjust those lots to zero first.',
+              );
+            }
+            await tx.lot.deleteMany({
+              where: { organizationId, productId: id },
+            });
+          }
+          const updated = await tx.product.update({
+            where: { id },
+            data,
+            include: PRODUCT_INCLUDE,
+          });
+          if (trackLotsChange === true) {
+            // Existing stock becomes LEGACY lots (no expiry), one
+            // per warehouse level, so the lot invariant holds.
+            await ensureLotsCoverLevels(tx, organizationId, id);
+          }
+          await this.audit.recordFor(
+            auth,
+            organizationId,
+            'product.update',
+            'product',
+            id,
+            { fields: Object.keys(data) },
+            tx,
+          );
+          return updated;
+        },
+      );
       this.alerts.scheduleEvaluate(organizationId);
       return productView(product as never);
     } catch (error) {
@@ -305,28 +321,60 @@ export class ProductsService {
 
   /** Soft-archive: history (movements, order items) is preserved. */
   async archive(organizationId: string, id: string, auth?: AuthContext) {
-    const existing = await this.findInOrg(organizationId, id);
-    if (existing.archivedAt) return productView(existing as never);
-    const product = await this.prisma.product.update({
-      where: { id },
-      data: { archivedAt: new Date() },
-      include: PRODUCT_INCLUDE,
-    });
-    await this.audit.recordFor(auth, organizationId, 'product.archive', 'product', id);
-    this.alerts.scheduleEvaluate(organizationId);
+    let mutated = false;
+    const product = await this.prisma.withOrganization(
+      organizationId,
+      async (tx) => {
+        const existing = await this.findInOrg(tx, organizationId, id);
+        if (existing.archivedAt) return existing;
+        mutated = true;
+        const updated = await tx.product.update({
+          where: { id },
+          data: { archivedAt: new Date() },
+          include: PRODUCT_INCLUDE,
+        });
+        await this.audit.recordFor(
+          auth,
+          organizationId,
+          'product.archive',
+          'product',
+          id,
+          null,
+          tx,
+        );
+        return updated;
+      },
+    );
+    if (mutated) this.alerts.scheduleEvaluate(organizationId);
     return productView(product as never);
   }
 
   async restore(organizationId: string, id: string, auth?: AuthContext) {
-    const existing = await this.findInOrg(organizationId, id);
-    if (!existing.archivedAt) return productView(existing as never);
-    const product = await this.prisma.product.update({
-      where: { id },
-      data: { archivedAt: null },
-      include: PRODUCT_INCLUDE,
-    });
-    await this.audit.recordFor(auth, organizationId, 'product.restore', 'product', id);
-    this.alerts.scheduleEvaluate(organizationId);
+    let mutated = false;
+    const product = await this.prisma.withOrganization(
+      organizationId,
+      async (tx) => {
+        const existing = await this.findInOrg(tx, organizationId, id);
+        if (!existing.archivedAt) return existing;
+        mutated = true;
+        const updated = await tx.product.update({
+          where: { id },
+          data: { archivedAt: null },
+          include: PRODUCT_INCLUDE,
+        });
+        await this.audit.recordFor(
+          auth,
+          organizationId,
+          'product.restore',
+          'product',
+          id,
+          null,
+          tx,
+        );
+        return updated;
+      },
+    );
+    if (mutated) this.alerts.scheduleEvaluate(organizationId);
     return productView(product as never);
   }
 
@@ -339,7 +387,7 @@ export class ProductsService {
     if (dto.quantity === 0) {
       throw new BadRequestException('Quantity cannot be zero.');
     }
-    const product = await this.prisma.$transaction(async (tx) => {
+    const product = await this.prisma.withOrganization(organizationId, async (tx) => {
       // Existence check first so "not found", "archived" and
       // "insufficient stock" stay distinct errors. The organizationId
       // scope makes cross-tenant ids indistinguishable from missing.
@@ -422,14 +470,20 @@ export class ProductsService {
         },
       });
 
-      return tx.product.findUniqueOrThrow({
+      const full = await tx.product.findUniqueOrThrow({
         where: { id },
         include: PRODUCT_INCLUDE,
       });
-    });
-    await this.audit.recordFor(auth, organizationId, 'stock.move', 'product', id, {
-      quantity: dto.quantity,
-      warehouseId: dto.warehouseId ?? null,
+      await this.audit.recordFor(
+        auth,
+        organizationId,
+        'stock.move',
+        'product',
+        id,
+        { quantity: dto.quantity, warehouseId: dto.warehouseId ?? null },
+        tx,
+      );
+      return full;
     });
     this.alerts.scheduleEvaluate(organizationId);
     return productView(product as never);
@@ -437,26 +491,31 @@ export class ProductsService {
 
   /** Lots of one product (FEFO order), optionally one warehouse. */
   async listLots(organizationId: string, id: string, warehouseId?: string) {
-    const product = await this.prisma.product.findFirst({
-      where: { id, organizationId },
-      select: { id: true, trackLots: true },
-    });
-    if (!product) throw new NotFoundException('Product not found.');
-    if (warehouseId) {
-      const warehouse = await this.prisma.warehouse.findFirst({
-        where: { id: warehouseId, organizationId },
-        select: { id: true },
-      });
-      if (!warehouse) throw new NotFoundException('Warehouse not found.');
-    }
-    const lots = await this.prisma.lot.findMany({
-      where: {
-        organizationId,
-        productId: id,
-        ...(warehouseId ? { warehouseId } : {}),
+    const lots = await this.prisma.withOrganization(
+      organizationId,
+      async (tx) => {
+        const product = await tx.product.findFirst({
+          where: { id, organizationId },
+          select: { id: true, trackLots: true },
+        });
+        if (!product) throw new NotFoundException('Product not found.');
+        if (warehouseId) {
+          const warehouse = await tx.warehouse.findFirst({
+            where: { id: warehouseId, organizationId },
+            select: { id: true },
+          });
+          if (!warehouse) throw new NotFoundException('Warehouse not found.');
+        }
+        return tx.lot.findMany({
+          where: {
+            organizationId,
+            productId: id,
+            ...(warehouseId ? { warehouseId } : {}),
+          },
+          include: { warehouse: { select: { name: true } } },
+        });
       },
-      include: { warehouse: { select: { name: true } } },
-    });
+    );
     return [...lots].sort(fefoSort).map((lot) => ({
       ...lotView(lot as never),
       warehouseName:
@@ -466,17 +525,22 @@ export class ProductsService {
   }
 
   async movements(organizationId: string, id: string) {
-    const product = await this.prisma.product.findFirst({
-      where: { id, organizationId },
-      select: { id: true },
-    });
-    if (!product) throw new NotFoundException('Product not found.');
-    const movements = await this.prisma.stockMovement.findMany({
-      where: { productId: id, organizationId },
-      include: { warehouse: { select: { name: true } } },
-      orderBy: { createdAt: 'desc' },
-      take: 100,
-    });
+    const movements = await this.prisma.withOrganization(
+      organizationId,
+      async (tx) => {
+        const product = await tx.product.findFirst({
+          where: { id, organizationId },
+          select: { id: true },
+        });
+        if (!product) throw new NotFoundException('Product not found.');
+        return tx.stockMovement.findMany({
+          where: { productId: id, organizationId },
+          include: { warehouse: { select: { name: true } } },
+          orderBy: { createdAt: 'desc' },
+          take: 100,
+        });
+      },
+    );
     return movements.map((m) => ({
       id: m.id,
       organizationId: m.organizationId,
@@ -525,62 +589,94 @@ export class ProductsService {
       valid.push({ rowNumber, row: result.row });
     });
 
-    // Resolve the target warehouse once, before creating anything, so a
-    // bad warehouse id fails the whole request with 404/400.
-    const warehouse = await resolveWarehouse(
-      this.prisma,
-      organizationId,
-      warehouseId,
-    );
+    // CSV import is a long path, but partial success forbids one
+    // transaction for the whole file (a failed row must not roll
+    // back its neighbours, and a Postgres error would abort a
+    // shared transaction anyway). So: one scoped transaction for
+    // the pre-checks, then one per row, all with the long timeout.
+    const importTxOptions = { timeout: 55_000, maxWait: 10_000 };
 
-    if (valid.length > 0) {
-      const existing = await this.prisma.product.findMany({
-        where: {
+    // Resolve the target warehouse once, before creating anything, so a
+    // bad warehouse id fails the whole request with 404/400. The
+    // existing-SKU pre-check rides in the same scoped transaction.
+    const { warehouse, existingSkus } = await this.prisma.withOrganization(
+      organizationId,
+      async (tx) => {
+        const warehouse = await resolveWarehouse(
+          tx,
           organizationId,
-          sku: { in: valid.map((v) => v.row.sku) },
-        },
-        select: { sku: true },
-      });
-      const existingSkus = new Set(existing.map((p) => p.sku));
-      for (let i = valid.length - 1; i >= 0; i--) {
-        if (existingSkus.has(valid[i].row.sku)) {
-          errors.push({
-            row: valid[i].rowNumber,
-            sku: valid[i].row.sku,
-            message: `A product with SKU "${valid[i].row.sku}" already exists.`,
-          });
-          valid.splice(i, 1);
-        }
+          warehouseId,
+        );
+        const existing =
+          valid.length > 0
+            ? await tx.product.findMany({
+                where: {
+                  organizationId,
+                  sku: { in: valid.map((v) => v.row.sku) },
+                },
+                select: { sku: true },
+              })
+            : [];
+        return {
+          warehouse,
+          existingSkus: new Set(existing.map((prod) => prod.sku)),
+        };
+      },
+      importTxOptions,
+    );
+    for (let i = valid.length - 1; i >= 0; i--) {
+      if (existingSkus.has(valid[i].row.sku)) {
+        errors.push({
+          row: valid[i].rowNumber,
+          sku: valid[i].row.sku,
+          message: `A product with SKU "${valid[i].row.sku}" already exists.`,
+        });
+        valid.splice(i, 1);
       }
     }
 
     const categoryCache = new Map<string, string>();
+    // Each distinct category resolves in its own scoped transaction
+    // (cached afterwards), as before: a category created for a row
+    // that later fails persists, and the unique-constraint race
+    // recovery below can re-read in a fresh transaction instead of
+    // querying an aborted one.
     const resolveCategory = async (name: string): Promise<string> => {
       const key = name.toLowerCase();
       const cached = categoryCache.get(key);
       if (cached) return cached;
-      let category = await this.prisma.category.findFirst({
-        where: {
+      const findByName = (tx: TenantTx, mode?: 'insensitive') =>
+        tx.category.findFirst({
+          where: {
+            organizationId,
+            name: mode ? { equals: name, mode } : name,
+          },
+          select: { id: true },
+        });
+      let category: { id: string } | null;
+      try {
+        category = await this.prisma.withOrganization(
           organizationId,
-          name: { equals: name, mode: 'insensitive' as const },
-        },
-        select: { id: true },
-      });
-      if (!category) {
-        try {
-          category = await this.prisma.category.create({
-            data: { organizationId, name },
-            select: { id: true },
-          });
-        } catch (error) {
-          if (!isUniqueConstraintError(error)) throw error;
-          category = await this.prisma.category.findFirst({
-            where: { organizationId, name },
-            select: { id: true },
-          });
-          if (!category) throw error;
-        }
+          async (tx) => {
+            const found = await findByName(tx, 'insensitive');
+            if (found) return found;
+            return tx.category.create({
+              data: { organizationId, name },
+              select: { id: true },
+            });
+          },
+          importTxOptions,
+        );
+      } catch (error) {
+        if (!isUniqueConstraintError(error)) throw error;
+        category = await this.prisma.withOrganization(
+          organizationId,
+          (tx) => findByName(tx),
+          importTxOptions,
+        );
+        if (!category) throw error;
       }
+      if (!category) throw new Error(`Category "${name}" could not be resolved.`);
       categoryCache.set(key, category.id);
       return category.id;
     };
@@ -592,51 +688,55 @@ export class ProductsService {
           ? await resolveCategory(row.categoryName)
           : null;
         const initialStock = row.initialStock ?? 0;
-        await this.prisma.$transaction(async (tx) => {
-          const product = await tx.product.create({
-            data: {
-              organizationId,
-              name: row.name,
-              sku: row.sku,
-              unitPrice: row.unitPrice,
-              costPrice: row.costPrice ?? 0,
-              taxRate: row.taxRate ?? 20,
-              stock: initialStock,
-              reorderLevel: row.reorderLevel ?? 5,
-              trackLots: row.trackLots ?? false,
-              categoryId,
-            },
-          });
-          await tx.stockLevel.create({
-            data: {
-              organizationId,
-              productId: product.id,
-              warehouseId: warehouse.id,
-              quantity: initialStock,
-            },
-          });
-          if (initialStock > 0) {
-            await tx.stockMovement.create({
+        await this.prisma.withOrganization(
+          organizationId,
+          async (tx) => {
+            const product = await tx.product.create({
+              data: {
+                organizationId,
+                name: row.name,
+                sku: row.sku,
+                unitPrice: row.unitPrice,
+                costPrice: row.costPrice ?? 0,
+                taxRate: row.taxRate ?? 20,
+                stock: initialStock,
+                reorderLevel: row.reorderLevel ?? 5,
+                trackLots: row.trackLots ?? false,
+                categoryId,
+              },
+            });
+            await tx.stockLevel.create({
               data: {
                 organizationId,
                 productId: product.id,
                 warehouseId: warehouse.id,
                 quantity: initialStock,
-                reason: 'Initial stock',
               },
             });
-            if (row.trackLots) {
-              await addToLot(tx, {
-                organizationId,
-                productId: product.id,
-                warehouseId: warehouse.id,
-                quantity: initialStock,
-                lotNumber: row.lotNumber,
-                expiryDate: row.expiryDate,
+            if (initialStock > 0) {
+              await tx.stockMovement.create({
+                data: {
+                  organizationId,
+                  productId: product.id,
+                  warehouseId: warehouse.id,
+                  quantity: initialStock,
+                  reason: 'Initial stock',
+                },
               });
+              if (row.trackLots) {
+                await addToLot(tx, {
+                  organizationId,
+                  productId: product.id,
+                  warehouseId: warehouse.id,
+                  quantity: initialStock,
+                  lotNumber: row.lotNumber,
+                  expiryDate: row.expiryDate,
+                });
+              }
             }
-          }
-        });
+          },
+          importTxOptions,
+        );
         created++;
       } catch (error) {
         errors.push({
@@ -650,6 +750,8 @@ export class ProductsService {
     }
 
     errors.sort((a, b) => a.row - b.row);
+    // Audit after the per-row transactions commit; recordFor
+    // self-scopes when no client is passed.
     await this.audit.recordFor(auth, organizationId, 'product.import', 'product', null, {
       created,
       errors: errors.length,

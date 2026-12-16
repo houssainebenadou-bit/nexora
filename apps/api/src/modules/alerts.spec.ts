@@ -11,8 +11,17 @@ const ORG_ID = 'org-1';
 const NOW = new Date('2026-12-16T12:00:00Z');
 const daysAgo = (n: number) => new Date(NOW.getTime() - n * 86400000);
 
+/** Fake PrismaService.withOrganization: runs fn with the fake itself
+ *  as the tx client, so delegate assertions keep working. */
+const scoped = <T extends object>(prisma: T) =>
+  Object.assign(prisma, {
+    withOrganization: jest.fn(
+      async (_org: string, fn: (tx: T) => Promise<unknown>) => fn(prisma),
+    ),
+  });
+
 function make(overrides: Record<string, unknown> = {}) {
-  const prisma = {
+  const prisma = scoped({
     product: { findMany: jest.fn().mockResolvedValue([]) },
     stockMovement: { groupBy: jest.fn().mockResolvedValue([]) },
     salesOrder: { findMany: jest.fn().mockResolvedValue([]) },
@@ -27,7 +36,7 @@ function make(overrides: Record<string, unknown> = {}) {
       count: jest.fn().mockResolvedValue(0),
     },
     ...overrides,
-  };
+  });
   return { service: new AlertsService(prisma as never), prisma };
 }
 
@@ -231,6 +240,12 @@ describe('AlertsService list / read', () => {
     const result = await service.list(ORG_ID, { unreadOnly: true });
     expect(result.unreadCount).toBe(1);
     expect(result.notifications[0]).toMatchObject({ id: 'n1', type: 'LOW_STOCK' });
+    // list wraps once; evaluate reuses that tx (no nesting).
+    expect(prisma.withOrganization).toHaveBeenCalledTimes(1);
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+    );
     expect(prisma.notification.findMany.mock.calls[1][0].where).toEqual({
       organizationId: ORG_ID,
       resolvedAt: null,

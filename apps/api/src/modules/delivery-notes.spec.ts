@@ -32,6 +32,8 @@ function make() {
     salesOrder: { findFirst: jest.fn().mockResolvedValue(ORDER) },
     deliveryNote: {
       findFirst: jest.fn().mockResolvedValue(null),
+      findMany: jest.fn().mockResolvedValue([]),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       create: jest.fn(async ({ data }: never) => ({
         id: 'dn-1',
         createdAt: new Date(),
@@ -68,13 +70,13 @@ function make() {
       update: jest.fn(),
     },
   };
-  const prisma = {
-    deliveryNote: {
-      findMany: jest.fn().mockResolvedValue([]),
-      findFirst: jest.fn(),
-      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-    },
-    $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+  const prisma: any = {
+    // Shared delegate so prisma.* and tx.* assertions both record.
+    deliveryNote: tx.deliveryNote,
+    withOrganization: jest.fn(
+      async (_org: string, fn: (t: unknown) => unknown) =>
+        fn(Object.assign({}, prisma, tx)),
+    ),
   };
   return { service: new DeliveryNotesService(prisma as never), prisma, tx };
 }
@@ -152,6 +154,18 @@ describe('DeliveryNotesService.createForOrder', () => {
       expect.objectContaining({
         where: { id: 'order-1', organizationId: 'org-2' },
       }),
+    );
+  });
+});
+
+describe('DeliveryNotesService RLS scoping', () => {
+  it('creates inside withOrganization with Serializable isolation', async () => {
+    const { service, prisma } = make();
+    await service.createForOrder(auth, 'order-1', {});
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      'org-1',
+      expect.any(Function),
+      { isolationLevel: 'Serializable' },
     );
   });
 });

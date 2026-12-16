@@ -1,5 +1,5 @@
 import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AuditService } from './audit.service';
 import { AuthContext, moneyNumber, roundMoney } from './common';
 import { DashboardService } from './dashboard.service';
@@ -190,6 +190,8 @@ export class AiService {
    * quota guard. Fails closed (503) if the counter cannot be read —
    * never spend Gemini quota uncounted.
    */
+  // AiRateLimit is an identity/infra table with no RLS policy (see
+  // docs/RLS.md): deliberately unscoped, outside any org transaction.
   private async assertRateLimit(userId: string): Promise<void> {
     const windowStart = new Date(Math.floor(Date.now() / 60_000) * 60_000);
     let rows: { count: number }[];
@@ -224,10 +226,10 @@ export class AiService {
 
   /** Bounded tenant summary sent to the AI service (no personal data
    *  beyond aggregate counts; product names/SKUs only). */
-  private async buildSummary(organizationId: string) {
+  private async buildSummary(organizationId: string, tx: TenantTx) {
     const [summary, topSellers, discountedOrders] = await Promise.all([
-      this.dashboard.summary(organizationId),
-      this.prisma.salesOrderItem.groupBy({
+      this.dashboard.summary(organizationId, tx),
+      tx.salesOrderItem.groupBy({
         by: ['productId', 'productName', 'sku'],
         where: {
           order: { organizationId, status: 'CONFIRMED' },
@@ -241,8 +243,8 @@ export class AiService {
       // net each product's allocated discount share out of the
       // top-sellers revenue below. Guarded so a partial fake without
       // findMany degrades to gross instead of breaking the summary.
-      typeof this.prisma.salesOrder.findMany === 'function'
-        ? this.prisma.salesOrder.findMany({
+      typeof tx.salesOrder.findMany === 'function'
+        ? tx.salesOrder.findMany({
             where: { organizationId, status: 'CONFIRMED', discountTotal: { gt: 0 } },
             select: {
               discountTotal: true,
@@ -287,7 +289,7 @@ export class AiService {
     }
     let topAlerts: { type: string; severity: string; params: unknown }[] = [];
     try {
-      topAlerts = await this.prisma.notification.findMany({
+      topAlerts = await tx.notification.findMany({
         where: { organizationId, resolvedAt: null },
         orderBy: { createdAt: 'desc' },
         take: 5,
@@ -344,14 +346,29 @@ export class AiService {
     const lang = detectLanguage(question, localeHint);
     const toolsUsed = selectTools(question);
     const periodDays = parsePeriodDays(question);
-    const baseSummary = await this.buildSummary(auth.organizationId);
-    const toolResults = await runAiTools(
-      this.prisma,
-      auth.organizationId,
-      toolsUsed,
-      periodDays,
-      lang,
-    );
+    // All tenant-data gathering (dashboard summary + tools) runs in
+    // ONE org-scoped transaction; the provider HTTP call happens
+    // after this returns, so it never holds the transaction (or the
+    // single pooled connection) open.
+    const { baseSummary, toolResults } =
+      await this.prisma.withOrganization(
+        auth.organizationId,
+        async (tx) => {
+          const baseSummary = await this.buildSummary(
+            auth.organizationId,
+            tx,
+          );
+          const toolResults = await runAiTools(
+            tx,
+            auth.organizationId,
+            toolsUsed,
+            periodDays,
+            lang,
+          );
+          return { baseSummary, toolResults };
+        },
+        { timeout: 30_000 },
+      );
     // Headline figures, de-duplicated by key (first tool wins).
     const figures: AiFigure[] = [];
     const seen = new Set<string>();
@@ -394,6 +411,8 @@ export class AiService {
   async ask(auth: AuthContext, dto: AskAiDto): Promise<AiAskResponse> {
     await this.assertRateLimit(auth.userId);
     // Audit the question's existence/length only, never its content.
+    // No tx passed: recordFor self-scopes in its own short org
+    // transaction, before/outside the data-gathering wrap below.
     await this.audit.recordFor(auth, auth.organizationId, 'ai.ask', 'ai', null, {
       questionLength: dto.question.length,
     });

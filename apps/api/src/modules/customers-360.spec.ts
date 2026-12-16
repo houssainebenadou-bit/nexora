@@ -7,6 +7,10 @@ jest.mock('../prisma/prisma.service', () => ({
   PrismaService: class PrismaService {},
 }));
 
+// backup.service imports Prisma.DbNull from the generated client;
+// unit tests run without one (see jest.config.js), so stub it.
+jest.mock('@prisma/client', () => ({ Prisma: { DbNull: Symbol('DbNull') } }));
+
 import { BackupService, validateBackup } from './backup.service';
 import { AuthContext, hasPermission, PERMISSIONS_KEY } from './common';
 import { CustomersController } from './customers.controller';
@@ -25,6 +29,49 @@ const member: AuthContext = {
   role: 'MEMBER',
 };
 const fakeAudit = () => ({ recordFor: jest.fn().mockResolvedValue(undefined) });
+/**
+ * RLS fake for PrismaService.withOrganization: runs the callback
+ * with a client merging the prisma fake and the tx fake delegate by
+ * delegate. When both fakes define the same method, the call goes
+ * to whichever mock the test configured (tx wins when both are
+ * configured), so existing assertions on prisma.* / tx.* keep
+ * recording the calls they always did. Without a tx fake the
+ * callback receives the prisma fake itself.
+ */
+function withOrganizationFake(getPrisma: () => any, tx?: any) {
+  return jest.fn(
+    async (_organizationId: string, fn: (t: any) => unknown) => {
+      const prisma = getPrisma();
+      if (!tx) return fn(prisma);
+      const merged: Record<string, any> = { ...prisma };
+      for (const [key, delegate] of Object.entries<any>(tx)) {
+        const base = prisma[key] ?? {};
+        const combined: Record<string, any> = { ...base, ...delegate };
+        for (const [method, txFn] of Object.entries<any>(delegate)) {
+          const prismaFn = base[method];
+          if (
+            typeof txFn === 'function' &&
+            typeof prismaFn === 'function' &&
+            txFn !== prismaFn
+          ) {
+            combined[method] = jest.fn((...args: any[]) => {
+              const txConfigured =
+                txFn.getMockImplementation?.() !== undefined;
+              const prismaConfigured =
+                prismaFn.getMockImplementation?.() !== undefined;
+              const target =
+                txConfigured || !prismaConfigured ? txFn : prismaFn;
+              return target(...args);
+            });
+          }
+        }
+        merged[key] = combined;
+      }
+      return fn(merged);
+    },
+  );
+}
+
 
 const customerRow = {
   id: 'cu1',
@@ -166,6 +213,7 @@ function make360() {
         { id: 'p2', taxRate: 10 },
       ]),
     },
+    withOrganization: withOrganizationFake(() => prisma),
   };
   const audit = fakeAudit();
   return {
@@ -180,6 +228,10 @@ describe('CustomersService.get360', () => {
     const { service, prisma } = make360();
     const result = await service.get360(ORG_ID, 'cu1');
 
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+    );
     expect(prisma.customer.findFirst).toHaveBeenCalledWith({
       where: { id: 'cu1', organizationId: ORG_ID },
     });
@@ -389,14 +441,16 @@ describe('customer notes', () => {
       data: { notes: 'Secret interne' },
     });
     expect(result).toMatchObject({ id: 'cu1', notes: 'Secret interne' });
-    expect(audit.recordFor).toHaveBeenCalledWith(
+    expect(audit.recordFor.mock.calls[0].slice(0, 6)).toEqual([
       member,
       ORG_ID,
       'customer.notes_update',
       'customer',
       'cu1',
       { notesLength: 'Secret interne'.length },
-    );
+    ]);
+    // Audit row is written inside the scoped transaction.
+    expect(audit.recordFor.mock.calls[0][6]).toBeDefined();
     expect(JSON.stringify(audit.recordFor.mock.calls)).not.toContain(
       'Secret interne',
     );
@@ -514,6 +568,7 @@ describe('backup customer notes', () => {
       purchaseReceipt: { findMany: empty },
       notification: { findMany: empty },
       auditEvent: { findMany: empty },
+      withOrganization: withOrganizationFake(() => prisma),
     };
     const service = new BackupService(prisma as never, fakeAudit() as never);
     const backup = await service.export(owner);
@@ -548,6 +603,7 @@ describe('backup customer notes', () => {
       const prisma = {
         organization: { findUnique: jest.fn().mockResolvedValue(null) },
         $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+        withOrganization: withOrganizationFake(() => prisma, tx),
       };
       return {
         service: new BackupService(prisma as never, fakeAudit() as never),

@@ -66,7 +66,7 @@ function makePrisma() {
 
 function makeService() {
   const { prisma, tx } = makePrisma();
-  const audit = { record: jest.fn().mockResolvedValue(undefined) };
+  const audit = { record: jest.fn().mockResolvedValue(undefined), recordScoped: jest.fn().mockResolvedValue(undefined) };
   const mailer = {
     sendPasswordReset: jest.fn().mockResolvedValue({ delivered: true }),
     sendEmailVerification: jest.fn().mockResolvedValue({ delivered: true }),
@@ -427,8 +427,7 @@ describe('AuthService.forgotPassword / resetPassword', () => {
     const ttl = stored.expiresAt.getTime() - Date.now();
     expect(ttl).toBeGreaterThan(59 * 60_000);
     expect(ttl).toBeLessThanOrEqual(60 * 60_000 + 5_000);
-    expect(audit.record).toHaveBeenCalledWith(
-      prisma,
+    expect(audit.recordScoped).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'auth.password_reset_requested' }),
     );
 
@@ -436,6 +435,56 @@ describe('AuthService.forgotPassword / resetPassword', () => {
     const unknown = await service.forgotPassword({ email: 'ghost@example.com' });
     expect(unknown).toEqual(known);
     expect(mailer.sendPasswordReset).toHaveBeenCalledTimes(1);
+  });
+
+  it('forgot: awaits the mail send before responding (serverless freeze)', async () => {
+    const { service, prisma, mailer } = makeService();
+    prisma.user.findUnique.mockResolvedValue(user);
+    prisma.membership.findMany.mockResolvedValue([membership(ORG_A, 'OWNER')]);
+    let releaseMail!: (value: { delivered: boolean }) => void;
+    mailer.sendPasswordReset.mockReturnValue(
+      new Promise((resolve) => {
+        releaseMail = resolve;
+      }),
+    );
+    let responded = false;
+    const pending = service
+      .forgotPassword({ email: 'sara@example.com' })
+      .then((result) => {
+        responded = true;
+        return result;
+      });
+    // Let token issuance run; response must still be pending.
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mailer.sendPasswordReset).toHaveBeenCalledTimes(1);
+    expect(responded).toBe(false);
+    releaseMail({ delivered: true });
+    await expect(pending).resolves.toEqual({
+      message: expect.stringContaining('If an account exists'),
+    });
+    expect(responded).toBe(true);
+  });
+
+  it('forgot: mail failure still returns the same generic message', async () => {
+    const { service, prisma, mailer } = makeService();
+    prisma.user.findUnique.mockResolvedValue(user);
+    prisma.membership.findMany.mockResolvedValue([membership(ORG_A, 'OWNER')]);
+    mailer.sendPasswordReset.mockResolvedValue({
+      delivered: false,
+      reason: 'send_failed',
+    });
+    await expect(
+      service.forgotPassword({ email: 'sara@example.com' }),
+    ).resolves.toEqual({
+      message: expect.stringContaining('If an account exists'),
+    });
+    mailer.sendPasswordReset.mockRejectedValue(new Error('smtp down'));
+    await expect(
+      service.forgotPassword({ email: 'sara@example.com' }),
+    ).resolves.toEqual({
+      message: expect.stringContaining('If an account exists'),
+    });
   });
 
   it('reset: claims token, sets password, revokes all refresh tokens, verifies email', async () => {
@@ -470,8 +519,7 @@ describe('AuthService.forgotPassword / resetPassword', () => {
       where: { userId: 'user-1', revokedAt: null },
       data: { revokedAt: expect.any(Date) },
     });
-    expect(audit.record).toHaveBeenCalledWith(
-      prisma,
+    expect(audit.recordScoped).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'auth.password_reset' }),
     );
   });
@@ -544,8 +592,7 @@ describe('AuthService.verifyEmail / resendVerification / me', () => {
       where: { id: 'user-1' },
       data: { emailVerifiedAt: expect.any(Date) },
     });
-    expect(audit.record).toHaveBeenCalledWith(
-      prisma,
+    expect(audit.recordScoped).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'auth.email_verified' }),
     );
   });

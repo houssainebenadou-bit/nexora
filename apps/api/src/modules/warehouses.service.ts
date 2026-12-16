@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AuditService } from './audit.service';
 import { AuthContext, isUniqueConstraintError } from './common';
 import { ensureDefaultWarehouse } from './stock-helpers';
@@ -34,8 +34,8 @@ export class WarehousesService {
     private readonly audit: AuditService = new AuditService(prisma),
   ) {}
 
-  private async stockUnitsByWarehouse(organizationId: string) {
-    const grouped = await this.prisma.stockLevel.groupBy({
+  private async stockUnitsByWarehouse(tx: TenantTx, organizationId: string) {
+    const grouped = await tx.stockLevel.groupBy({
       by: ['warehouseId'],
       where: { organizationId },
       _sum: { quantity: true },
@@ -46,25 +46,27 @@ export class WarehousesService {
   }
 
   async list(organizationId: string, includeArchived = false) {
-    // Organizations created before round 2 get their default lazily.
-    await ensureDefaultWarehouse(this.prisma, organizationId);
-    const [warehouses, units] = await Promise.all([
-      this.prisma.warehouse.findMany({
-        where: {
-          organizationId,
-          ...(includeArchived ? {} : { archivedAt: null }),
-        },
-        orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
-      }),
-      this.stockUnitsByWarehouse(organizationId),
-    ]);
-    return warehouses.map((w) =>
-      warehouseView(w as never, units.get(w.id) ?? 0),
-    );
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      // Organizations created before round 2 get their default lazily.
+      await ensureDefaultWarehouse(tx, organizationId);
+      const [warehouses, units] = await Promise.all([
+        tx.warehouse.findMany({
+          where: {
+            organizationId,
+            ...(includeArchived ? {} : { archivedAt: null }),
+          },
+          orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
+        }),
+        this.stockUnitsByWarehouse(tx, organizationId),
+      ]);
+      return warehouses.map((w) =>
+        warehouseView(w as never, units.get(w.id) ?? 0),
+      );
+    });
   }
 
-  private async findInOrg(organizationId: string, id: string) {
-    const warehouse = await this.prisma.warehouse.findFirst({
+  private async findInOrg(tx: TenantTx, organizationId: string, id: string) {
+    const warehouse = await tx.warehouse.findFirst({
       where: { id, organizationId },
     });
     if (!warehouse) throw new NotFoundException('Warehouse not found.');
@@ -72,11 +74,12 @@ export class WarehousesService {
   }
 
   private async assertNameFree(
+    tx: TenantTx,
     organizationId: string,
     name: string,
     exceptId?: string,
   ) {
-    const clash = await this.prisma.warehouse.findFirst({
+    const clash = await tx.warehouse.findFirst({
       where: {
         organizationId,
         name: { equals: name, mode: 'insensitive' as const },
@@ -96,17 +99,17 @@ export class WarehousesService {
     dto: CreateWarehouseDto,
     auth?: AuthContext,
   ) {
-    await ensureDefaultWarehouse(this.prisma, organizationId);
-    await this.assertNameFree(organizationId, dto.name);
     try {
-      const warehouse = await this.prisma.$transaction(async (tx) => {
+      return await this.prisma.withOrganization(organizationId, async (tx) => {
+        await ensureDefaultWarehouse(tx, organizationId);
+        await this.assertNameFree(tx, organizationId, dto.name);
         if (dto.isDefault) {
           await tx.warehouse.updateMany({
             where: { organizationId, isDefault: true },
             data: { isDefault: false },
           });
         }
-        return tx.warehouse.create({
+        const warehouse = await tx.warehouse.create({
           data: {
             organizationId,
             name: dto.name,
@@ -114,12 +117,17 @@ export class WarehousesService {
             isDefault: dto.isDefault ?? false,
           },
         });
+        await this.audit.recordFor(
+          auth,
+          organizationId,
+          'warehouse.create',
+          'warehouse',
+          warehouse.id,
+          { name: warehouse.name, isDefault: warehouse.isDefault },
+          tx,
+        );
+        return warehouseView(warehouse as never, 0);
       });
-      await this.audit.recordFor(auth, organizationId, 'warehouse.create', 'warehouse', warehouse.id, {
-        name: warehouse.name,
-        isDefault: warehouse.isDefault,
-      });
-      return warehouseView(warehouse as never, 0);
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         throw new ConflictException(
@@ -136,20 +144,20 @@ export class WarehousesService {
     dto: UpdateWarehouseDto,
     auth?: AuthContext,
   ) {
-    const existing = await this.findInOrg(organizationId, id);
-    if (existing.archivedAt) {
-      throw new BadRequestException('Cannot update an archived warehouse.');
-    }
-    if (dto.name !== undefined) {
-      await this.assertNameFree(organizationId, dto.name, id);
-    }
-    if (dto.isDefault === false && existing.isDefault) {
-      throw new BadRequestException(
-        'Cannot unset the default warehouse; promote another warehouse instead.',
-      );
-    }
     try {
-      const warehouse = await this.prisma.$transaction(async (tx) => {
+      return await this.prisma.withOrganization(organizationId, async (tx) => {
+        const existing = await this.findInOrg(tx, organizationId, id);
+        if (existing.archivedAt) {
+          throw new BadRequestException('Cannot update an archived warehouse.');
+        }
+        if (dto.name !== undefined) {
+          await this.assertNameFree(tx, organizationId, dto.name, id);
+        }
+        if (dto.isDefault === false && existing.isDefault) {
+          throw new BadRequestException(
+            'Cannot unset the default warehouse; promote another warehouse instead.',
+          );
+        }
         if (dto.isDefault === true && !existing.isDefault) {
           await tx.warehouse.updateMany({
             where: { organizationId, isDefault: true },
@@ -160,13 +168,19 @@ export class WarehousesService {
         if (dto.name !== undefined) data.name = dto.name;
         if (dto.code !== undefined) data.code = dto.code;
         if (dto.isDefault !== undefined) data.isDefault = dto.isDefault;
-        return tx.warehouse.update({ where: { id }, data });
+        const warehouse = await tx.warehouse.update({ where: { id }, data });
+        await this.audit.recordFor(
+          auth,
+          organizationId,
+          'warehouse.update',
+          'warehouse',
+          id,
+          { fields: Object.keys(dto) },
+          tx,
+        );
+        const units = await this.stockUnitsByWarehouse(tx, organizationId);
+        return warehouseView(warehouse as never, units.get(id) ?? 0);
       });
-      await this.audit.recordFor(auth, organizationId, 'warehouse.update', 'warehouse', id, {
-        fields: Object.keys(dto),
-      });
-      const units = await this.stockUnitsByWarehouse(organizationId);
-      return warehouseView(warehouse as never, units.get(id) ?? 0);
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         throw new ConflictException(
@@ -178,51 +192,71 @@ export class WarehousesService {
   }
 
   async setDefault(organizationId: string, id: string, auth?: AuthContext) {
-    const existing = await this.findInOrg(organizationId, id);
-    if (existing.archivedAt) {
-      throw new BadRequestException('Cannot make an archived warehouse the default.');
-    }
-    const warehouse = await this.prisma.$transaction(async (tx) => {
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const existing = await this.findInOrg(tx, organizationId, id);
+      if (existing.archivedAt) {
+        throw new BadRequestException(
+          'Cannot make an archived warehouse the default.',
+        );
+      }
       await tx.warehouse.updateMany({
         where: { organizationId, isDefault: true },
         data: { isDefault: false },
       });
-      return tx.warehouse.update({
+      const warehouse = await tx.warehouse.update({
         where: { id },
         data: { isDefault: true },
       });
+      await this.audit.recordFor(
+        auth,
+        organizationId,
+        'warehouse.set_default',
+        'warehouse',
+        id,
+        null,
+        tx,
+      );
+      const units = await this.stockUnitsByWarehouse(tx, organizationId);
+      return warehouseView(warehouse as never, units.get(id) ?? 0);
     });
-    await this.audit.recordFor(auth, organizationId, 'warehouse.set_default', 'warehouse', id);
-    const units = await this.stockUnitsByWarehouse(organizationId);
-    return warehouseView(warehouse as never, units.get(id) ?? 0);
   }
 
   /** Soft-archive; the default and stocked warehouses are protected. */
   async archive(organizationId: string, id: string, auth?: AuthContext) {
-    const existing = await this.findInOrg(organizationId, id);
-    if (existing.archivedAt) {
-      const units = await this.stockUnitsByWarehouse(organizationId);
-      return warehouseView(existing as never, units.get(id) ?? 0);
-    }
-    if (existing.isDefault) {
-      throw new BadRequestException(
-        'Cannot archive the default warehouse; promote another warehouse first.',
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const existing = await this.findInOrg(tx, organizationId, id);
+      if (existing.archivedAt) {
+        const units = await this.stockUnitsByWarehouse(tx, organizationId);
+        return warehouseView(existing as never, units.get(id) ?? 0);
+      }
+      if (existing.isDefault) {
+        throw new BadRequestException(
+          'Cannot archive the default warehouse; promote another warehouse first.',
+        );
+      }
+      const stocked = await tx.stockLevel.findFirst({
+        where: { organizationId, warehouseId: id, quantity: { gt: 0 } },
+        select: { id: true },
+      });
+      if (stocked) {
+        throw new BadRequestException(
+          'Cannot archive a warehouse that still holds stock; transfer it out first.',
+        );
+      }
+      const warehouse = await tx.warehouse.update({
+        where: { id },
+        data: { archivedAt: new Date() },
+      });
+      await this.audit.recordFor(
+        auth,
+        organizationId,
+        'warehouse.archive',
+        'warehouse',
+        id,
+        null,
+        tx,
       );
-    }
-    const stocked = await this.prisma.stockLevel.findFirst({
-      where: { organizationId, warehouseId: id, quantity: { gt: 0 } },
-      select: { id: true },
+      return warehouseView(warehouse as never, 0);
     });
-    if (stocked) {
-      throw new BadRequestException(
-        'Cannot archive a warehouse that still holds stock; transfer it out first.',
-      );
-    }
-    const warehouse = await this.prisma.warehouse.update({
-      where: { id },
-      data: { archivedAt: new Date() },
-    });
-    await this.audit.recordFor(auth, organizationId, 'warehouse.archive', 'warehouse', id);
-    return warehouseView(warehouse as never, 0);
   }
 }

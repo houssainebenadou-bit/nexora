@@ -39,7 +39,8 @@ function make() {
     },
     salesOrder: {
       create: jest.fn(),
-      findFirst: jest.fn(),
+      findFirst: jest.fn().mockResolvedValue(null),
+      findMany: jest.fn().mockResolvedValue([]),
       findFirstOrThrow: jest.fn(),
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
@@ -60,12 +61,14 @@ function make() {
       upsert: jest.fn().mockResolvedValue({}),
     },
   };
-  const prisma = {
-    salesOrder: {
-      findFirst: jest.fn().mockResolvedValue(null),
-      findMany: jest.fn().mockResolvedValue([]),
-    },
-    $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+  const prisma: any = {
+    // Shared delegate: pre-wrap reads and in-tx reads hit the same
+    // mocks, so assertions record on both prisma.* and tx.*.
+    salesOrder: tx.salesOrder,
+    withOrganization: jest.fn(
+      async (_org: string, fn: (t: unknown) => unknown) =>
+        fn(Object.assign({}, prisma, tx)),
+    ),
   };
   return { service: new OrdersService(prisma as never), prisma, tx };
 }
@@ -220,7 +223,15 @@ describe('OrdersService.create', () => {
     });
     expect(replayed).toBe(true);
     expect(order.id).toBe('order-1');
-    expect(prisma.$transaction).not.toHaveBeenCalled();
+    // The replay lookup is a tenant read, so it runs inside the
+    // org-scoped transaction (RLS GUC) — but it must not mutate:
+    // no order row, no stock decrement.
+    expect(prisma.withOrganization).toHaveBeenCalledTimes(1);
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+    );
+    expect(tx.salesOrder.create).not.toHaveBeenCalled();
     expect(tx.product.updateMany).not.toHaveBeenCalled();
   });
 
@@ -245,6 +256,22 @@ describe('OrdersService.create', () => {
     });
     expect(replayed).toBe(true);
     expect(order.id).toBe('order-winner');
+  });
+});
+
+describe('OrdersService RLS scoping', () => {
+  it('runs list inside withOrganization for the caller org', async () => {
+    const { service, prisma } = make();
+    await service.list(ORG_ID, 'CONFIRMED');
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+    );
+    expect(prisma.salesOrder.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { organizationId: ORG_ID, status: 'CONFIRMED' },
+      }),
+    );
   });
 });
 

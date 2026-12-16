@@ -5,12 +5,27 @@ jest.mock('../prisma/prisma.service', () => ({
   PrismaService: class PrismaService {},
 }));
 
+// backup.service imports the Prisma.DbNull sentinel as a value; mock
+// it so the suite stays hermetic without a generated Prisma client.
+jest.mock('@prisma/client', () => ({
+  Prisma: { DbNull: Symbol('DbNull') },
+}));
+
 import { BackupService, validateBackup } from './backup.service';
 import { AuthContext } from './common';
 
 const ORG_ID = 'org-1';
 const owner: AuthContext = { userId: 'owner-1', organizationId: ORG_ID, role: 'OWNER' };
 const fakeAudit = () => ({ recordFor: jest.fn().mockResolvedValue(undefined) });
+
+/** Fake PrismaService.withOrganization: runs fn with the fake itself
+ *  as the tx client, so delegate assertions keep working. */
+const scoped = <T extends object>(prisma: T) =>
+  Object.assign(prisma, {
+    withOrganization: jest.fn(
+      async (_org: string, fn: (tx: T) => Promise<unknown>) => fn(prisma),
+    ),
+  });
 
 function sampleBackup() {
   return {
@@ -286,7 +301,7 @@ function sampleBackup() {
 describe('BackupService.export', () => {
   function make() {
     const empty = jest.fn().mockResolvedValue([]);
-    const prisma = {
+    const prisma = scoped({
       organization: {
         findUnique: jest.fn().mockResolvedValue({
           id: ORG_ID,
@@ -390,7 +405,7 @@ describe('BackupService.export', () => {
           },
         ]),
       },
-    };
+    });
     return {
       service: new BackupService(prisma as never, fakeAudit() as never),
       prisma,
@@ -398,8 +413,13 @@ describe('BackupService.export', () => {
   }
 
   it('exports a whitelisted shape with no secrets, memberships or user emails', async () => {
-    const { service } = make();
+    const { service, prisma } = make();
     const backup = await service.export(owner, true);
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+      { timeout: 55_000 },
+    );
     const serialized = JSON.stringify(backup);
     expect(backup.schemaVersion).toBe(1);
     expect(backup.organization).toMatchObject({ name: 'Alpha', ice: '001234567000089' });
@@ -523,7 +543,9 @@ describe('BackupService.import', () => {
           .fn()
           .mockResolvedValue(slugTaken ? { id: 'org-existing' } : null),
       },
-      $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+      withOrganization: jest.fn(
+        async (_org: string, fn: (t: typeof tx) => unknown) => fn(tx),
+      ),
     };
     return {
       service: new BackupService(prisma as never, fakeAudit() as never),
@@ -534,9 +556,21 @@ describe('BackupService.import', () => {
   }
 
   it('creates a new organization, remaps ids and rebuilds invoice counters', async () => {
-    const { service, tx, created } = make();
+    const { service, prisma, tx, created } = make();
     const result = await service.import(owner, sampleBackup());
-    expect(result.organizationId).toBe('org-imported');
+    // The new org id is pre-generated so the import transaction can
+    // be scoped to it (RLS WITH CHECK); it is not the caller's org.
+    const newOrgId = result.organizationId;
+    expect(newOrgId).toBeTruthy();
+    expect(newOrgId).not.toBe(ORG_ID);
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      newOrgId,
+      expect.any(Function),
+      { timeout: 55_000 },
+    );
+    expect(tx.organization.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ id: newOrgId }),
+    });
     expect(result.counts).toMatchObject({
       products: 1,
       warehouses: 2,
@@ -558,12 +592,12 @@ describe('BackupService.import', () => {
     });
     // Importer becomes OWNER of the new organization.
     expect(tx.membership.create).toHaveBeenCalledWith({
-      data: { userId: 'owner-1', organizationId: 'org-imported', role: 'OWNER' },
+      data: { userId: 'owner-1', organizationId: newOrgId, role: 'OWNER' },
     });
     // Every id remapped: no original id survives, references consistent.
     const product = (created.product as Record<string, unknown>[])[0];
     expect(product.id).not.toBe('p1');
-    expect(product.organizationId).toBe('org-imported');
+    expect(product.organizationId).toBe(newOrgId);
     const levels = created.stockLevel as Record<string, unknown>[];
     expect(levels.map((l) => l.quantity).sort()).toEqual([3, 7]);
     expect(levels.every((l) => l.productId === product.id)).toBe(true);
@@ -573,7 +607,7 @@ describe('BackupService.import', () => {
     expect(invoice.number).toBe('FAC-2026-0003'); // preserved
     // Counter rebuilt at the imported maximum.
     expect(tx.invoiceCounter.create).toHaveBeenCalledWith({
-      data: { organizationId: 'org-imported', year: 2026, lastNumber: 3 },
+      data: { organizationId: newOrgId, year: 2026, lastNumber: 3 },
     });
     // Notification dedupe key + params remapped to the new product id.
     const notification = (created.notification as Record<string, unknown>[])[0];
@@ -588,7 +622,7 @@ describe('BackupService.import', () => {
     expect(note.orderId).toBe(order.id);
     expect(note.number).toBe('BL-2026-0002');
     expect(tx.deliveryNoteCounter.create).toHaveBeenCalledWith({
-      data: { organizationId: 'org-imported', year: 2026, lastNumber: 2 },
+      data: { organizationId: newOrgId, year: 2026, lastNumber: 2 },
     });
     const expense = (created.expense as Record<string, unknown>[])[0];
     expect(expense.amount).toBe('8500.00');
@@ -613,7 +647,7 @@ describe('BackupService.import', () => {
     expect(invoice.discountLabel).toBe('BIENVENUE10 (-10%)');
     const employee = (created.employee as Record<string, unknown>[])[0];
     expect(employee.id).not.toBe('emp-1');
-    expect(employee.organizationId).toBe('org-imported');
+    expect(employee.organizationId).toBe(newOrgId);
     expect((created.attendance as Record<string, unknown>[])[0].employeeId).toBe(employee.id);
     const leave = (created.leaveRequest as Record<string, unknown>[])[0];
     expect(leave.employeeId).toBe(employee.id);
@@ -785,7 +819,7 @@ describe('BackupService.import', () => {
       await expect(service.import(owner, backup)).rejects.toBeInstanceOf(
         BadRequestException,
       );
-      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.withOrganization).not.toHaveBeenCalled();
       expect(tx.organization.create).not.toHaveBeenCalled();
       void label;
     }
@@ -872,7 +906,9 @@ describe('BackupService.import lot backfill', () => {
     }));
     const prisma = {
       organization: { findUnique: jest.fn().mockResolvedValue(null) },
-      $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+      withOrganization: jest.fn(
+        async (_org: string, fn: (t: typeof tx) => unknown) => fn(tx),
+      ),
     };
     const service = new BackupService(prisma as never, fakeAudit() as never);
     await service.import(owner, backup);

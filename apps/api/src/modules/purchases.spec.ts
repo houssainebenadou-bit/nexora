@@ -62,8 +62,10 @@ function make() {
     purchaseOrder: {
       create: jest.fn(),
       findFirst: jest.fn(),
+      findMany: jest.fn().mockResolvedValue([]),
       findFirstOrThrow: jest.fn(),
       update: jest.fn().mockResolvedValue({}),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     purchaseOrderItem: {
       deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
@@ -84,13 +86,13 @@ function make() {
     stockLevel: { upsert: jest.fn().mockResolvedValue({}) },
     stockMovement: { create: jest.fn().mockResolvedValue({}) },
   };
-  const prisma = {
-    purchaseOrder: {
-      findMany: jest.fn().mockResolvedValue([]),
-      findFirst: jest.fn(),
-      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-    },
-    $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+  const prisma: any = {
+    // Shared delegate so prisma.* and tx.* assertions both record.
+    purchaseOrder: tx.purchaseOrder,
+    withOrganization: jest.fn(
+      async (_org: string, fn: (t: unknown) => unknown) =>
+        fn(Object.assign({}, prisma, tx)),
+    ),
   };
   const service = new PurchasesService(
     prisma as never,
@@ -163,6 +165,22 @@ describe('PurchasesService.create / update', () => {
         items: [{ productId: 'p1', quantity: 1, unitCost: 1 }],
       }),
     ).rejects.toThrow(/draft/);
+  });
+});
+
+describe('PurchasesService RLS scoping', () => {
+  it('runs list inside withOrganization for the caller org', async () => {
+    const { service, prisma } = make();
+    await service.list(ORG_ID, 'DRAFT');
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+    );
+    expect(prisma.purchaseOrder.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { organizationId: ORG_ID, status: 'DRAFT' },
+      }),
+    );
   });
 });
 

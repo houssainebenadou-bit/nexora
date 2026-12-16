@@ -1,4 +1,4 @@
-import { PrismaService } from '../prisma/prisma.service';
+import { TenantTx } from '../prisma/prisma.service';
 import { moneyNumber, roundMoney } from './common';
 import { allocateProportionalCents } from './promos.service';
 
@@ -499,7 +499,10 @@ function figure(
 /* ------------------------------------------------------------------ */
 
 interface ToolContext {
-  prisma: PrismaService;
+  // Org-scoped transaction client from PrismaService.withOrganization
+  // (RLS GUC set by the caller); tools must never receive the root
+  // client, which would run tenant queries unscoped.
+  prisma: TenantTx;
   organizationId: string;
   periodDays: number;
   lang: DetectedLanguage;
@@ -508,7 +511,7 @@ interface ToolContext {
 }
 
 /** Optional delegate access (guarded; see header comment). */
-function optionalDelegate<T>(prisma: PrismaService, name: string): T | null {
+function optionalDelegate<T>(prisma: TenantTx, name: string): T | null {
   const delegate = (prisma as unknown as Record<string, unknown>)[name] as
     | Record<string, unknown>
     | undefined;
@@ -1490,7 +1493,7 @@ const TOOL_RUNNERS: Record<AiToolName, (ctx: ToolContext) => Promise<AiToolResul
  * answer from the base summary and say what is missing.
  */
 export async function runAiTools(
-  prisma: PrismaService,
+  prisma: TenantTx,
   organizationId: string,
   tools: AiToolName[],
   periodDays: number,

@@ -10,11 +10,20 @@ import { AuthContext } from './common';
 
 const auth: AuthContext = { userId: 'user-1', organizationId: 'org-1', role: 'MEMBER' };
 
+/** Fake PrismaService.withOrganization: runs fn with the fake itself
+ *  as the tx client, so delegate assertions keep working. */
+const scoped = <T extends object>(prisma: T) =>
+  Object.assign(prisma, {
+    withOrganization: jest.fn(
+      async (_org: string, fn: (tx: T) => Promise<unknown>) => fn(prisma),
+    ),
+  });
+
 function make() {
   // In-JS stand-in for the AiRateLimit upsert: keyed by userId,
   // resets when the stored window is older than the incoming one.
   const rateLimitRows = new Map<string, { windowStart: Date; count: number }>();
-  const prisma = {
+  const prisma = scoped({
     $queryRaw: jest.fn(
       async (_strings: unknown, userId: string, windowStart: Date) => {
         const row = rateLimitRows.get(userId);
@@ -75,7 +84,7 @@ function make() {
     },
     // No customerReturn / purchaseReceipt / lot delegates: the
     // guarded tools must degrade gracefully without them.
-  };
+  });
   const dashboard = {
     summary: jest.fn().mockResolvedValue({
       totals: { products: 2, lowStock: 1, inventoryValue: 2200, customers: 3, orders: 2, revenue: 1500.5 },
@@ -160,12 +169,20 @@ describe('AiService', () => {
       json: async () => ({ mode: 'gemini', answer: 'Deux produits en stock faible.' }),
     });
     global.fetch = fetchMock as never;
-    const { service, prisma } = make();
+    const { service, prisma, dashboard } = make();
 
     const answer = await service.ask(auth, {
       question: 'Quels produits sont en stock faible ?',
       locale: 'fr',
     });
+    // Tenant data gathering in one org-scoped transaction; the
+    // dashboard summary reuses that tx instead of nesting.
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      'org-1',
+      expect.any(Function),
+      { timeout: 30_000 },
+    );
+    expect(dashboard.summary).toHaveBeenCalledWith('org-1', prisma);
     expect(answer).toMatchObject({ mode: 'gemini', answer: 'Deux produits en stock faible.', language: 'fr' });
     expect(answer.toolsUsed).toContain('low_stock_reorder');
     expect(answer.figures).toContainEqual(expect.objectContaining({ key: 'lowStockCount', value: 1 }));

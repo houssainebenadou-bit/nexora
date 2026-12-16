@@ -1,5 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { moneyNumber, moneyString, roundMoney } from './common';
 import { EXPIRING_SOON_DAYS, daysUntilExpiry } from './lots';
 
@@ -50,19 +50,35 @@ export class AlertsService {
     void this.evaluate(organizationId).catch(() => undefined);
   }
 
+  /**
+   * Recompute alerts under the org's RLS scope. Callers already inside
+   * PrismaService.withOrganization (dashboard summary, list below)
+   * pass their `tx` so evaluation reuses it — nesting a second
+   * transaction would deadlock on connection_limit=1 pooling.
+   * scheduleEvaluate passes nothing and self-scopes.
+   */
   async evaluate(
     organizationId: string,
     now: Date = new Date(),
+    tx?: TenantTx,
   ): Promise<{ triggered: string[]; resolved: string[] }> {
     try {
-      return await this.evaluateInner(organizationId, now);
+      return tx
+        ? await this.evaluateInner(organizationId, now, tx)
+        : await this.prisma.withOrganization(organizationId, (scopedTx) =>
+            this.evaluateInner(organizationId, now, scopedTx),
+          );
     } catch {
       // Alerts must never fail the operation that triggered them.
       return { triggered: [], resolved: [] };
     }
   }
 
-  private async evaluateInner(organizationId: string, now: Date) {
+  private async evaluateInner(
+    organizationId: string,
+    now: Date,
+    tx: TenantTx,
+  ) {
     const dayMs = 24 * 60 * 60 * 1000;
     const dormantCutoff = new Date(now.getTime() - 30 * dayMs);
     const last7Start = new Date(now.getTime() - 7 * dayMs);
@@ -73,7 +89,7 @@ export class AlertsService {
     );
     const [products, lastMovements, recentOrders, overdueInvoices, existing, expiringLots] =
       await Promise.all([
-        this.prisma.product.findMany({
+        tx.product.findMany({
           where: { organizationId, archivedAt: null },
           select: {
             id: true,
@@ -84,12 +100,12 @@ export class AlertsService {
             createdAt: true,
           },
         }),
-        this.prisma.stockMovement.groupBy({
+        tx.stockMovement.groupBy({
           by: ['productId'],
           where: { organizationId },
           _max: { createdAt: true },
         }),
-        this.prisma.salesOrder.findMany({
+        tx.salesOrder.findMany({
           where: {
             organizationId,
             status: 'CONFIRMED',
@@ -97,7 +113,7 @@ export class AlertsService {
           },
           select: { total: true, createdAt: true },
         }),
-        this.prisma.invoice.findMany({
+        tx.invoice.findMany({
           where: {
             organizationId,
             status: 'ISSUED',
@@ -105,7 +121,7 @@ export class AlertsService {
           },
           select: { id: true, number: true, totalTtc: true, dueDate: true },
         }),
-        this.prisma.notification.findMany({
+        tx.notification.findMany({
           where: { organizationId },
           select: {
             id: true,
@@ -118,8 +134,8 @@ export class AlertsService {
         // Lots expiring within 30 days or already expired (only
         // while they still hold stock). Guarded so older mocks /
         // partial clients without the lot delegate degrade to none.
-        typeof this.prisma.lot?.findMany === 'function'
-          ? this.prisma.lot.findMany({
+        typeof tx.lot?.findMany === 'function'
+          ? tx.lot.findMany({
               where: {
                 organizationId,
                 quantity: { gt: 0 },
@@ -263,7 +279,7 @@ export class AlertsService {
     const triggered: string[] = [];
     for (const [dedupeKey, alert] of desired) {
       const prior = existingByKey.get(dedupeKey);
-      await this.prisma.notification.upsert({
+      await tx.notification.upsert({
         where: {
           organizationId_dedupeKey: { organizationId, dedupeKey },
         },
@@ -297,7 +313,7 @@ export class AlertsService {
         continue;
       }
       if (desired.has(notification.dedupeKey)) continue;
-      await this.prisma.notification.update({
+      await tx.notification.update({
         where: { id: notification.id },
         data: { resolvedAt: now },
       });
@@ -311,69 +327,75 @@ export class AlertsService {
     organizationId: string,
     options: { unreadOnly?: boolean; includeResolved?: boolean } = {},
   ) {
-    await this.evaluate(organizationId);
-    const where = {
-      organizationId,
-      ...(options.includeResolved ? {} : { resolvedAt: null }),
-      ...(options.unreadOnly ? { readAt: null } : {}),
-    };
-    const [notifications, unreadCount] = await Promise.all([
-      this.prisma.notification.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-        take: 100,
-      }),
-      this.prisma.notification.count({
-        where: { organizationId, resolvedAt: null, readAt: null },
-      }),
-    ]);
-    return {
-      notifications: notifications.map((n) => ({
-        id: n.id,
-        type: n.type,
-        severity: n.severity,
-        entityType: n.entityType,
-        entityId: n.entityId,
-        dedupeKey: n.dedupeKey,
-        params: n.params,
-        readAt: n.readAt,
-        resolvedAt: n.resolvedAt,
-        createdAt: n.createdAt,
-      })),
-      unreadCount,
-    };
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      await this.evaluate(organizationId, new Date(), tx);
+      const where = {
+        organizationId,
+        ...(options.includeResolved ? {} : { resolvedAt: null }),
+        ...(options.unreadOnly ? { readAt: null } : {}),
+      };
+      const [notifications, unreadCount] = await Promise.all([
+        tx.notification.findMany({
+          where,
+          orderBy: { createdAt: 'desc' },
+          take: 100,
+        }),
+        tx.notification.count({
+          where: { organizationId, resolvedAt: null, readAt: null },
+        }),
+      ]);
+      return {
+        notifications: notifications.map((n) => ({
+          id: n.id,
+          type: n.type,
+          severity: n.severity,
+          entityType: n.entityType,
+          entityId: n.entityId,
+          dedupeKey: n.dedupeKey,
+          params: n.params,
+          readAt: n.readAt,
+          resolvedAt: n.resolvedAt,
+          createdAt: n.createdAt,
+        })),
+        unreadCount,
+      };
+    });
   }
 
   async markRead(organizationId: string, id: string) {
-    const existing = await this.prisma.notification.findFirst({
-      where: { id, organizationId },
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const existing = await tx.notification.findFirst({
+        where: { id, organizationId },
+      });
+      if (!existing) throw new NotFoundException('Notification not found.');
+      const notification = existing.readAt
+        ? existing
+        : await tx.notification.update({
+            where: { id },
+            data: { readAt: new Date() },
+          });
+      return {
+        id: notification.id,
+        type: notification.type,
+        severity: notification.severity,
+        entityType: notification.entityType,
+        entityId: notification.entityId,
+        dedupeKey: notification.dedupeKey,
+        params: notification.params,
+        readAt: notification.readAt,
+        resolvedAt: notification.resolvedAt,
+        createdAt: notification.createdAt,
+      };
     });
-    if (!existing) throw new NotFoundException('Notification not found.');
-    const notification = existing.readAt
-      ? existing
-      : await this.prisma.notification.update({
-          where: { id },
-          data: { readAt: new Date() },
-        });
-    return {
-      id: notification.id,
-      type: notification.type,
-      severity: notification.severity,
-      entityType: notification.entityType,
-      entityId: notification.entityId,
-      dedupeKey: notification.dedupeKey,
-      params: notification.params,
-      readAt: notification.readAt,
-      resolvedAt: notification.resolvedAt,
-      createdAt: notification.createdAt,
-    };
   }
 
   async markAllRead(organizationId: string) {
-    const { count } = await this.prisma.notification.updateMany({
-      where: { organizationId, resolvedAt: null, readAt: null },
-      data: { readAt: new Date() },
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const { count } = await tx.notification.updateMany({
+        where: { organizationId, resolvedAt: null, readAt: null },
+        data: { readAt: new Date() },
+      });
+      return { updated: count };
     });
-    return { updated: count };
   }
 }

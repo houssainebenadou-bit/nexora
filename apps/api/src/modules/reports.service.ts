@@ -83,33 +83,16 @@ export class ReportsService {
       throw new BadRequestException('Period cannot exceed 366 days.');
     }
 
-    const [orders, customerReturns] = await Promise.all([
-      this.prisma.salesOrder.findMany({
-        where: {
-          organizationId,
-          status: 'CONFIRMED',
-          createdAt: { gte: from, lte: to },
-        },
-        include: {
-          items: {
-            include: {
-              product: {
-                select: {
-                  categoryId: true,
-                  category: { select: { id: true, name: true } },
-                },
-              },
-            },
-          },
-        },
-        orderBy: { createdAt: 'asc' },
-      }),
-      typeof this.prisma.customerReturn?.findMany === 'function'
-        ? this.prisma.customerReturn.findMany({
+    // Tenant reads under the org RLS scope; the aggregation below
+    // is pure computation and stays outside the transaction.
+    const [orders, customerReturns] =
+      await this.prisma.withOrganization(organizationId, (tx) =>
+        Promise.all([
+          tx.salesOrder.findMany({
             where: {
               organizationId,
               status: 'CONFIRMED',
-              confirmedAt: { gte: from, lte: to },
+              createdAt: { gte: from, lte: to },
             },
             include: {
               items: {
@@ -123,10 +106,32 @@ export class ReportsService {
                 },
               },
             },
-            orderBy: { confirmedAt: 'asc' },
-          })
-        : Promise.resolve([]),
-    ]);
+            orderBy: { createdAt: 'asc' },
+          }),
+          typeof tx.customerReturn?.findMany === 'function'
+            ? tx.customerReturn.findMany({
+                where: {
+                  organizationId,
+                  status: 'CONFIRMED',
+                  confirmedAt: { gte: from, lte: to },
+                },
+                include: {
+                  items: {
+                    include: {
+                      product: {
+                        select: {
+                          categoryId: true,
+                          category: { select: { id: true, name: true } },
+                        },
+                      },
+                    },
+                  },
+                },
+                orderBy: { confirmedAt: 'asc' },
+              })
+            : Promise.resolve([]),
+        ]),
+      );
 
     const totals = newBucket();
     const byCustomerMap = new Map<

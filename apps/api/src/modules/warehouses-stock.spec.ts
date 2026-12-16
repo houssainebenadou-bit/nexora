@@ -14,6 +14,49 @@ const OTHER_ORG_ID = 'org-2';
 const auth: AuthContext = { userId: 'admin-1', organizationId: ORG_ID, role: 'ADMIN' };
 const fakeAudit = () => ({ recordFor: jest.fn().mockResolvedValue(undefined) });
 const fakeAlerts = () => ({ scheduleEvaluate: jest.fn() });
+/**
+ * RLS fake for PrismaService.withOrganization: runs the callback
+ * with a client merging the prisma fake and the tx fake delegate by
+ * delegate. When both fakes define the same method, the call goes
+ * to whichever mock the test configured (tx wins when both are
+ * configured), so existing assertions on prisma.* / tx.* keep
+ * recording the calls they always did. Without a tx fake the
+ * callback receives the prisma fake itself.
+ */
+function withOrganizationFake(getPrisma: () => any, tx?: any) {
+  return jest.fn(
+    async (_organizationId: string, fn: (t: any) => unknown) => {
+      const prisma = getPrisma();
+      if (!tx) return fn(prisma);
+      const merged: Record<string, any> = { ...prisma };
+      for (const [key, delegate] of Object.entries<any>(tx)) {
+        const base = prisma[key] ?? {};
+        const combined: Record<string, any> = { ...base, ...delegate };
+        for (const [method, txFn] of Object.entries<any>(delegate)) {
+          const prismaFn = base[method];
+          if (
+            typeof txFn === 'function' &&
+            typeof prismaFn === 'function' &&
+            txFn !== prismaFn
+          ) {
+            combined[method] = jest.fn((...args: any[]) => {
+              const txConfigured =
+                txFn.getMockImplementation?.() !== undefined;
+              const prismaConfigured =
+                prismaFn.getMockImplementation?.() !== undefined;
+              const target =
+                txConfigured || !prismaConfigured ? txFn : prismaFn;
+              return target(...args);
+            });
+          }
+        }
+        merged[key] = combined;
+      }
+      return fn(merged);
+    },
+  );
+}
+
 
 const MAIN = {
   id: 'wh-main',
@@ -48,6 +91,7 @@ describe('WarehousesService', () => {
         findFirst: jest.fn().mockResolvedValue(null),
       },
       $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+      withOrganization: withOrganizationFake(() => prisma, tx),
     };
     const service = new WarehousesService(
       prisma as never,
@@ -65,6 +109,10 @@ describe('WarehousesService', () => {
       { warehouseId: 'wh-2', _sum: { quantity: 3 } },
     ]);
     const result = await service.list(ORG_ID);
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+    );
     expect(result[0]).toMatchObject({ id: 'wh-main', isDefault: true, stockUnits: 12 });
     expect(result[1]).toMatchObject({ id: 'wh-2', stockUnits: 3 });
     expect(prisma.warehouse.findMany.mock.calls[0][0].where).toEqual({
@@ -160,6 +208,7 @@ describe('StockService transfers and counts', () => {
       warehouse: tx.warehouse,
       stockLevel: { findMany: jest.fn() },
       $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+      withOrganization: withOrganizationFake(() => prisma, tx),
     };
     const service = new StockService(
       prisma as never,
@@ -170,7 +219,7 @@ describe('StockService transfers and counts', () => {
   }
 
   it('transfers atomically with paired movements and no cached-total change', async () => {
-    const { service, tx } = make();
+    const { service, prisma, tx } = make();
     const result = await service.transfer(
       ORG_ID,
       {
@@ -180,6 +229,10 @@ describe('StockService transfers and counts', () => {
         quantity: 4,
       },
       auth,
+    );
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
     );
     expect(result).toMatchObject({ fromQuantity: 6, toQuantity: 4, quantity: 4 });
     // Source level conditional decrement, destination upsert increment.
@@ -297,7 +350,7 @@ describe('StockService transfers and counts', () => {
   });
 
   it('rejects counting archived products and duplicate lines', async () => {
-    const { service, tx } = make();
+    const { service, prisma, tx } = make();
     tx.product.findMany.mockResolvedValue([
       { id: 'p1', name: 'Laptop', sku: 'LAP-1', archivedAt: new Date() },
     ]);
@@ -319,5 +372,9 @@ describe('StockService transfers and counts', () => {
         ],
       }),
     ).rejects.toThrow(/Duplicate/);
+    // Duplicate validation is pure input checking: the countApply
+    // above opened one scoped transaction, the rejected preview
+    // must not open another.
+    expect(prisma.withOrganization).toHaveBeenCalledTimes(1);
   });
 });

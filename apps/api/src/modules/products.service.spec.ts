@@ -14,6 +14,49 @@ import { ProductsService } from './products.service';
 
 const ORG_ID = 'org-1';
 const OTHER_ORG_ID = 'org-2';
+/**
+ * RLS fake for PrismaService.withOrganization: runs the callback
+ * with a client merging the prisma fake and the tx fake delegate by
+ * delegate. When both fakes define the same method, the call goes
+ * to whichever mock the test configured (tx wins when both are
+ * configured), so existing assertions on prisma.* / tx.* keep
+ * recording the calls they always did. Without a tx fake the
+ * callback receives the prisma fake itself.
+ */
+function withOrganizationFake(getPrisma: () => any, tx?: any) {
+  return jest.fn(
+    async (_organizationId: string, fn: (t: any) => unknown) => {
+      const prisma = getPrisma();
+      if (!tx) return fn(prisma);
+      const merged: Record<string, any> = { ...prisma };
+      for (const [key, delegate] of Object.entries<any>(tx)) {
+        const base = prisma[key] ?? {};
+        const combined: Record<string, any> = { ...base, ...delegate };
+        for (const [method, txFn] of Object.entries<any>(delegate)) {
+          const prismaFn = base[method];
+          if (
+            typeof txFn === 'function' &&
+            typeof prismaFn === 'function' &&
+            txFn !== prismaFn
+          ) {
+            combined[method] = jest.fn((...args: any[]) => {
+              const txConfigured =
+                txFn.getMockImplementation?.() !== undefined;
+              const prismaConfigured =
+                prismaFn.getMockImplementation?.() !== undefined;
+              const target =
+                txConfigured || !prismaConfigured ? txFn : prismaFn;
+              return target(...args);
+            });
+          }
+        }
+        merged[key] = combined;
+      }
+      return fn(merged);
+    },
+  );
+}
+
 
 function productRow(overrides: Record<string, unknown> = {}) {
   return {
@@ -80,6 +123,7 @@ function makePrisma() {
     },
     stockMovement: { findMany: jest.fn() },
     $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
+    withOrganization: withOrganizationFake(() => prisma, tx),
   };
   return { prisma, tx };
 }
@@ -97,6 +141,10 @@ describe('ProductsService.list', () => {
       productRow({ categoryId: 'c1', category: { id: 'c1', name: 'Électronique' } }),
     ]);
     const result = await service.list(ORG_ID);
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+    );
     expect(prisma.product.findMany.mock.calls[0][0].where).toEqual({
       organizationId: ORG_ID,
       archivedAt: null,
@@ -268,7 +316,7 @@ describe('ProductsService.moveStock', () => {
     await expect(
       service.moveStock(ORG_ID, 'p1', { quantity: 0, reason: 'count' }),
     ).rejects.toBeInstanceOf(BadRequestException);
-    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.withOrganization).not.toHaveBeenCalled();
   });
 
   it('returns 404 for unknown or cross-tenant products', async () => {
@@ -414,6 +462,12 @@ describe('ProductsService.importRows', () => {
     expect(tx.product.create.mock.calls[0][0].data.categoryId).toBe('c-new');
     // Existing-SKU lookup is tenant-scoped.
     expect(prisma.product.findMany.mock.calls[0][0].where.organizationId).toBe(ORG_ID);
+    // Import transactions are org-scoped with the long timeout.
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+      { timeout: 55_000, maxWait: 10_000 },
+    );
   });
 
   it('reuses an existing category case-insensitively', async () => {

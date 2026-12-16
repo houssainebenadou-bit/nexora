@@ -17,6 +17,15 @@ const ORG_ID = 'org-1';
 const ownerAuth: AuthContext = { userId: 'owner-1', organizationId: ORG_ID, role: 'OWNER' };
 const adminAuth: AuthContext = { userId: 'admin-1', organizationId: ORG_ID, role: 'ADMIN' };
 
+/** Fake PrismaService.withOrganization: runs fn with the fake itself
+ *  as the tx client, so delegate assertions keep working. */
+const scoped = <T extends object>(prisma: T) =>
+  Object.assign(prisma, {
+    withOrganization: jest.fn(
+      async (_org: string, fn: (tx: T) => Promise<unknown>) => fn(prisma),
+    ),
+  });
+
 function membership(userId: string, role: string) {
   return {
     id: `m-${userId}`,
@@ -29,7 +38,7 @@ function membership(userId: string, role: string) {
 }
 
 function make() {
-  const prisma = {
+  const prisma = scoped({
     membership: {
       findMany: jest.fn(),
       findFirst: jest.fn(),
@@ -40,7 +49,7 @@ function make() {
     },
     user: { findUnique: jest.fn() },
     organization: { findUnique: jest.fn(), update: jest.fn() },
-  };
+  });
   return { service: new MembersService(prisma as never), prisma };
 }
 
@@ -55,6 +64,10 @@ describe('MembersService', () => {
       email: 'owner-1@example.com',
     });
     expect(result[0].joinedAt).toBeInstanceOf(Date);
+    expect(prisma.withOrganization).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.any(Function),
+    );
     expect(prisma.membership.findMany.mock.calls[0][0].where).toEqual({
       organizationId: ORG_ID,
     });

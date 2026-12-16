@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AuditService } from './audit.service';
 import {
   AuthContext,
@@ -248,7 +248,9 @@ type PromoRow = {
 };
 
 /**
- * Resolve + claim a promo code inside the order transaction.
+ * Resolve + claim a promo code inside the order transaction (the
+ * caller's PrismaService.withOrganization tx, so the claim runs
+ * under the same RLS GUC and commits/rolls back with the order).
  *
  * The claim is a single conditional updateMany (active, inside the
  * validity window, usedCount < maxUses) so two concurrent orders
@@ -385,16 +387,20 @@ export class PromosService {
   ) {}
 
   async list(organizationId: string) {
-    const promos = await this.prisma.promoCode.findMany({
-      where: { organizationId },
-      orderBy: { createdAt: 'desc' },
-      take: 200,
-    });
+    const promos = await this.prisma.withOrganization(
+      organizationId,
+      async (tx) =>
+        tx.promoCode.findMany({
+          where: { organizationId },
+          orderBy: { createdAt: 'desc' },
+          take: 200,
+        }),
+    );
     return promos.map((p) => promoView(p as never));
   }
 
-  private async findInOrg(organizationId: string, id: string) {
-    const promo = await this.prisma.promoCode.findFirst({
+  private async findInOrg(tx: TenantTx, organizationId: string, id: string) {
+    const promo = await tx.promoCode.findFirst({
       where: { id, organizationId },
     });
     if (!promo) throw new NotFoundException('Promo code not found.');
@@ -402,16 +408,20 @@ export class PromosService {
   }
 
   async get(organizationId: string, id: string) {
-    return promoView((await this.findInOrg(organizationId, id)) as never);
+    const promo = await this.prisma.withOrganization(organizationId, (tx) =>
+      this.findInOrg(tx, organizationId, id),
+    );
+    return promoView(promo as never);
   }
 
   /** A restricted code must point at a customer of the same tenant. */
   private async assertCustomerInOrg(
+    tx: TenantTx,
     organizationId: string,
     customerId: string | null | undefined,
   ) {
     if (!customerId) return;
-    const customer = await this.prisma.customer.findFirst({
+    const customer = await tx.customer.findFirst({
       where: { id: customerId, organizationId },
       select: { id: true },
     });
@@ -419,11 +429,12 @@ export class PromosService {
   }
 
   private async assertCodeFree(
+    tx: TenantTx,
     organizationId: string,
     code: string,
     exceptId?: string,
   ) {
-    const clash = await this.prisma.promoCode.findFirst({
+    const clash = await tx.promoCode.findFirst({
       where: {
         organizationId,
         code,
@@ -447,32 +458,38 @@ export class PromosService {
       validUntil: dto.validUntil ? new Date(dto.validUntil) : null,
     };
     validatePromoDefinition(definition);
-    await this.assertCustomerInOrg(organizationId, dto.customerId);
-    await this.assertCodeFree(organizationId, code);
     try {
-      const promo = await this.prisma.promoCode.create({
-        data: {
-          organizationId,
-          code,
-          type: definition.type,
-          value: moneyOfCents(centsOf(definition.value)),
-          minSubtotalHt:
-            definition.minSubtotalHt === null
-              ? null
-              : moneyOfCents(centsOf(definition.minSubtotalHt)),
-          maxUses: definition.maxUses,
-          validFrom: definition.validFrom,
-          validUntil: definition.validUntil,
-          active: dto.active ?? true,
-          customerId: dto.customerId ?? null,
+      const promo = await this.prisma.withOrganization(
+        organizationId,
+        async (tx) => {
+          await this.assertCustomerInOrg(tx, organizationId, dto.customerId);
+          await this.assertCodeFree(tx, organizationId, code);
+          const created = await tx.promoCode.create({
+            data: {
+              organizationId,
+              code,
+              type: definition.type,
+              value: moneyOfCents(centsOf(definition.value)),
+              minSubtotalHt:
+                definition.minSubtotalHt === null
+                  ? null
+                  : moneyOfCents(centsOf(definition.minSubtotalHt)),
+              maxUses: definition.maxUses,
+              validFrom: definition.validFrom,
+              validUntil: definition.validUntil,
+              active: dto.active ?? true,
+              customerId: dto.customerId ?? null,
+            },
+          });
+          await this.audit.recordFor(auth, organizationId, 'promo.create', 'promo_code', created.id, {
+            code: created.code,
+            type: created.type,
+            value: moneyString(created.value),
+            customerId: created.customerId ?? null,
+          }, tx);
+          return created;
         },
-      });
-      await this.audit.recordFor(auth, organizationId, 'promo.create', 'promo_code', promo.id, {
-        code: promo.code,
-        type: promo.type,
-        value: moneyString(promo.value),
-        customerId: promo.customerId ?? null,
-      });
+      );
       return promoView(promo as never);
     } catch (error) {
       if (isUniqueConstraintError(error)) {
@@ -488,63 +505,66 @@ export class PromosService {
     dto: UpdatePromoDto,
     auth?: AuthContext,
   ) {
-    const existing = await this.findInOrg(organizationId, id);
-    const code =
-      dto.code !== undefined ? normalizePromoCode(dto.code) : existing.code;
-    const definition: PromoDefinition = {
-      type: dto.type ?? (existing.type as PromoType),
-      value: dto.value ?? moneyNumber(existing.value),
-      minSubtotalHt:
-        dto.minSubtotalHt !== undefined
-          ? dto.minSubtotalHt
-          : existing.minSubtotalHt === null
-            ? null
-            : moneyNumber(existing.minSubtotalHt),
-      maxUses: dto.maxUses !== undefined ? dto.maxUses : existing.maxUses,
-      validFrom:
-        dto.validFrom !== undefined
-          ? dto.validFrom
-            ? new Date(dto.validFrom)
-            : null
-          : existing.validFrom,
-      validUntil:
-        dto.validUntil !== undefined
-          ? dto.validUntil
-            ? new Date(dto.validUntil)
-            : null
-          : existing.validUntil,
-    };
-    validatePromoDefinition(definition, existing.usedCount ?? 0);
-    if (dto.customerId !== undefined) {
-      await this.assertCustomerInOrg(organizationId, dto.customerId);
-    }
-    if (code !== existing.code) {
-      await this.assertCodeFree(organizationId, code, id);
-    }
-    const data: Record<string, unknown> = {
-      code,
-      type: definition.type,
-      value: moneyOfCents(centsOf(definition.value)),
-      minSubtotalHt:
-        definition.minSubtotalHt === null
-          ? null
-          : moneyOfCents(centsOf(definition.minSubtotalHt)),
-      maxUses: definition.maxUses,
-      validFrom: definition.validFrom,
-      validUntil: definition.validUntil,
-    };
-    if (dto.active !== undefined) data.active = dto.active;
-    if (dto.customerId !== undefined) data.customerId = dto.customerId;
+    let code = '';
     try {
-      const promo = await this.prisma.promoCode.update({
-        where: { id },
-        data: data as never,
+      return await this.prisma.withOrganization(organizationId, async (tx) => {
+        const existing = await this.findInOrg(tx, organizationId, id);
+        code =
+          dto.code !== undefined ? normalizePromoCode(dto.code) : existing.code;
+        const definition: PromoDefinition = {
+          type: dto.type ?? (existing.type as PromoType),
+          value: dto.value ?? moneyNumber(existing.value),
+          minSubtotalHt:
+            dto.minSubtotalHt !== undefined
+              ? dto.minSubtotalHt
+              : existing.minSubtotalHt === null
+                ? null
+                : moneyNumber(existing.minSubtotalHt),
+          maxUses: dto.maxUses !== undefined ? dto.maxUses : existing.maxUses,
+          validFrom:
+            dto.validFrom !== undefined
+              ? dto.validFrom
+                ? new Date(dto.validFrom)
+                : null
+              : existing.validFrom,
+          validUntil:
+            dto.validUntil !== undefined
+              ? dto.validUntil
+                ? new Date(dto.validUntil)
+                : null
+              : existing.validUntil,
+        };
+        validatePromoDefinition(definition, existing.usedCount ?? 0);
+        if (dto.customerId !== undefined) {
+          await this.assertCustomerInOrg(tx, organizationId, dto.customerId);
+        }
+        if (code !== existing.code) {
+          await this.assertCodeFree(tx, organizationId, code, id);
+        }
+        const data: Record<string, unknown> = {
+          code,
+          type: definition.type,
+          value: moneyOfCents(centsOf(definition.value)),
+          minSubtotalHt:
+            definition.minSubtotalHt === null
+              ? null
+              : moneyOfCents(centsOf(definition.minSubtotalHt)),
+          maxUses: definition.maxUses,
+          validFrom: definition.validFrom,
+          validUntil: definition.validUntil,
+        };
+        if (dto.active !== undefined) data.active = dto.active;
+        if (dto.customerId !== undefined) data.customerId = dto.customerId;
+        const promo = await tx.promoCode.update({
+          where: { id },
+          data: data as never,
+        });
+        await this.audit.recordFor(auth, organizationId, 'promo.update', 'promo_code', id, {
+          code: promo.code,
+          fields: Object.keys(data),
+        }, tx);
+        return promoView(promo as never);
       });
-      await this.audit.recordFor(auth, organizationId, 'promo.update', 'promo_code', id, {
-        code: promo.code,
-        fields: Object.keys(data),
-      });
-      return promoView(promo as never);
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         throw new ConflictException(`A promo code "${code}" already exists.`);
@@ -559,11 +579,13 @@ export class PromosService {
    * afterwards has no use to restore (the code is gone).
    */
   async remove(organizationId: string, id: string, auth?: AuthContext) {
-    const existing = await this.findInOrg(organizationId, id);
-    await this.prisma.promoCode.delete({ where: { id } });
-    await this.audit.recordFor(auth, organizationId, 'promo.delete', 'promo_code', id, {
-      code: existing.code,
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const existing = await this.findInOrg(tx, organizationId, id);
+      await tx.promoCode.delete({ where: { id } });
+      await this.audit.recordFor(auth, organizationId, 'promo.delete', 'promo_code', id, {
+        code: existing.code,
+      }, tx);
+      return { id, deleted: true };
     });
-    return { id, deleted: true };
   }
 }

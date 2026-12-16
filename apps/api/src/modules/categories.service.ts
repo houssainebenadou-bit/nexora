@@ -3,7 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, TenantTx } from '../prisma/prisma.service';
 import { AuditService } from './audit.service';
 import { AuthContext, isUniqueConstraintError } from './common';
 import { CreateCategoryDto, UpdateCategoryDto } from './categories.dto';
@@ -16,13 +16,17 @@ export class CategoriesService {
   ) {}
 
   async list(organizationId: string) {
-    const categories = await this.prisma.category.findMany({
-      where: { organizationId },
-      include: {
-        _count: { select: { products: { where: { archivedAt: null } } } },
-      },
-      orderBy: { name: 'asc' },
-    });
+    const categories = await this.prisma.withOrganization(
+      organizationId,
+      (tx) =>
+        tx.category.findMany({
+          where: { organizationId },
+          include: {
+            _count: { select: { products: { where: { archivedAt: null } } } },
+          },
+          orderBy: { name: 'asc' },
+        }),
+    );
     return categories.map((c) => ({
       id: c.id,
       organizationId: c.organizationId,
@@ -33,11 +37,12 @@ export class CategoriesService {
   }
 
   private async assertNameFree(
+    tx: TenantTx,
     organizationId: string,
     name: string,
     exceptId?: string,
   ) {
-    const clash = await this.prisma.category.findFirst({
+    const clash = await tx.category.findFirst({
       where: {
         organizationId,
         name: { equals: name, mode: 'insensitive' as const },
@@ -51,15 +56,23 @@ export class CategoriesService {
   }
 
   async create(organizationId: string, dto: CreateCategoryDto, auth?: AuthContext) {
-    await this.assertNameFree(organizationId, dto.name);
     try {
-      const category = await this.prisma.category.create({
-        data: { organizationId, name: dto.name },
+      return await this.prisma.withOrganization(organizationId, async (tx) => {
+        await this.assertNameFree(tx, organizationId, dto.name);
+        const category = await tx.category.create({
+          data: { organizationId, name: dto.name },
+        });
+        await this.audit.recordFor(
+          auth,
+          organizationId,
+          'category.create',
+          'category',
+          category.id,
+          { name: category.name },
+          tx,
+        );
+        return { ...category, productCount: 0 };
       });
-      await this.audit.recordFor(auth, organizationId, 'category.create', 'category', category.id, {
-        name: category.name,
-      });
-      return { ...category, productCount: 0 };
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         throw new ConflictException(
@@ -71,25 +84,33 @@ export class CategoriesService {
   }
 
   async update(organizationId: string, id: string, dto: UpdateCategoryDto, auth?: AuthContext) {
-    const existing = await this.prisma.category.findFirst({
-      where: { id, organizationId },
-      select: { id: true },
-    });
-    if (!existing) throw new NotFoundException('Category not found.');
-    await this.assertNameFree(organizationId, dto.name, id);
     try {
-      const category = await this.prisma.category.update({
-        where: { id },
-        data: { name: dto.name },
-        include: {
-          _count: { select: { products: { where: { archivedAt: null } } } },
-        },
+      return await this.prisma.withOrganization(organizationId, async (tx) => {
+        const existing = await tx.category.findFirst({
+          where: { id, organizationId },
+          select: { id: true },
+        });
+        if (!existing) throw new NotFoundException('Category not found.');
+        await this.assertNameFree(tx, organizationId, dto.name, id);
+        const category = await tx.category.update({
+          where: { id },
+          data: { name: dto.name },
+          include: {
+            _count: { select: { products: { where: { archivedAt: null } } } },
+          },
+        });
+        await this.audit.recordFor(
+          auth,
+          organizationId,
+          'category.update',
+          'category',
+          id,
+          { name: dto.name },
+          tx,
+        );
+        const { _count, ...rest } = category;
+        return { ...rest, productCount: _count.products };
       });
-      await this.audit.recordFor(auth, organizationId, 'category.update', 'category', id, {
-        name: dto.name,
-      });
-      const { _count, ...rest } = category;
-      return { ...rest, productCount: _count.products };
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         throw new ConflictException(
@@ -102,19 +123,27 @@ export class CategoriesService {
 
   /** Delete the category; its products keep existing with categoryId null. */
   async remove(organizationId: string, id: string, auth?: AuthContext) {
-    const existing = await this.prisma.category.findFirst({
-      where: { id, organizationId },
-      select: { id: true },
-    });
-    if (!existing) throw new NotFoundException('Category not found.');
-    await this.prisma.$transaction(async (tx) => {
+    return this.prisma.withOrganization(organizationId, async (tx) => {
+      const existing = await tx.category.findFirst({
+        where: { id, organizationId },
+        select: { id: true },
+      });
+      if (!existing) throw new NotFoundException('Category not found.');
       await tx.product.updateMany({
         where: { organizationId, categoryId: id },
         data: { categoryId: null },
       });
       await tx.category.delete({ where: { id } });
+      await this.audit.recordFor(
+        auth,
+        organizationId,
+        'category.delete',
+        'category',
+        id,
+        null,
+        tx,
+      );
+      return { id, deleted: true };
     });
-    await this.audit.recordFor(auth, organizationId, 'category.delete', 'category', id);
-    return { id, deleted: true };
   }
 }

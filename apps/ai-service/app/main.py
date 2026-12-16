@@ -20,7 +20,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 
-app = FastAPI(title="NEXORA AI Service", version="0.6.2")
+app = FastAPI(title="NEXORA AI Service", version="0.6.4")
 
 # The browser no longer calls this service directly (the API relays), but CORS
 # stays restricted to configured origins as defence in depth.
