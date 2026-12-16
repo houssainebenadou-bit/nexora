@@ -21,14 +21,12 @@ so the first load can take a few seconds.
 
 ## Screenshots
 
-<!-- TODO (v0.6.0): real captures pending — see docs/screenshots/README.md
-     for the 2-minute capture steps. Uncomment once the PNGs exist:
 ![NEXORA login](docs/screenshots/login.png)
+
 ![NEXORA dashboard](docs/screenshots/dashboard.png)
--->
-_Login and dashboard screenshots of the live demo are pending capture
-(instructions in [docs/screenshots/README.md](docs/screenshots/README.md));
-the live demo above shows the real UI in the meantime._
+
+![NEXORA HR](docs/screenshots/hr.png)
+_Login, dashboard and HR screenshots of the live demo._
 
 ## Features
 
