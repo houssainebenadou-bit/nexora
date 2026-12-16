@@ -1,0 +1,63 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nexora}
+      # Local demo default only — set a real password in .env anywhere else.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_local_only}
+      POSTGRES_DB: ${POSTGRES_DB:-nexora}
+    ports: ["${DB_PORT:-5432}:5432"]
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nexora} -d ${POSTGRES_DB:-nexora}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: ./apps/api
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-nexora}:${POSTGRES_PASSWORD:-change_me_local_only}@db:5432/${POSTGRES_DB:-nexora}?schema=public
+      PORT: 4000
+      # Browser origin(s) allowed to call the API, comma-separated.
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      # LOCAL-ONLY default so the demo starts out of the box. Set a real
+      # secret (>= 32 chars) in .env anywhere else — anyone who knows
+      # this value can forge access tokens.
+      JWT_SECRET: ${JWT_SECRET:-local-only-dev-secret-change-me-0123456789}
+      # Demo data (demo@nexora.local / Demo1234!). Set to "false" to
+      # start with an empty database and register your own account.
+      SEED_DEMO: ${SEED_DEMO:-true}
+      # The API proxies AI questions to the AI service; the browser
+      # never calls it directly.
+      AI_SERVICE_URL: http://ai-service:8000
+      AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:-}
+      # Set to "true" behind HTTPS so the refresh cookie is Secure.
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+    ports: ["${API_PORT:-4000}:4000"]
+    depends_on:
+      db: { condition: service_healthy }
+
+  web:
+    build:
+      context: ./apps/web
+      args:
+        # Used by the browser, so it must point at the host port
+        # (API_PORT), not the container name.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000/api}
+    ports: ["${WEB_PORT:-3000}:3000"]
+    depends_on: [api]
+
+  ai-service:
+    build: ./apps/ai-service
+    environment:
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      # Optional: without a key the copilot reports "not_configured".
+      # Put a real key only in your local .env, never in git.
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:-}
+    ports: ["${AI_PORT:-8000}:8000"]
+
+volumes:
+  postgres_data:

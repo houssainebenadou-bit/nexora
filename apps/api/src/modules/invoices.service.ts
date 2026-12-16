@@ -1,0 +1,297 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { PrismaService } from '../prisma/prisma.service';
+import { AlertsService } from './alerts.service';
+import { AuditService } from './audit.service';
+import {
+  AuthContext,
+  isUniqueConstraintError,
+  moneyNumber,
+  moneyString,
+} from './common';
+import { CreateInvoiceDto, InvoiceStatus } from './invoices.dto';
+import { generateInvoicePdf } from './invoices.pdf';
+
+/** Serialise an invoice; money fields are 2-decimal strings. */
+export function invoiceView(invoice: Record<string, unknown>) {
+  return {
+    id: invoice.id,
+    organizationId: invoice.organizationId,
+    orderId: invoice.orderId,
+    number: invoice.number,
+    issuedAt: invoice.issuedAt,
+    dueDate: invoice.dueDate,
+    paidAt: invoice.paidAt ?? null,
+    status: invoice.status,
+    subtotalHt: moneyString(invoice.subtotalHt),
+    totalTva: moneyString(invoice.totalTva),
+    totalTtc: moneyString(invoice.totalTtc),
+    customerSnapshot: invoice.customerSnapshot,
+    orgSnapshot: invoice.orgSnapshot,
+    lines: invoice.lines,
+    createdAt: invoice.createdAt,
+    updatedAt: invoice.updatedAt ?? invoice.createdAt,
+  };
+}
+
+/**
+ * Moroccan invoicing. Prices on sales orders are HT; TVA is applied
+ * per line at the product's current taxRate:
+ *   lineHt  = round2(quantity * unitPrice)
+ *   lineTva = round2(lineHt * taxRate / 100)
+ * Totals are the sums of the rounded lines (integer cents throughout).
+ * Numbering is FAC-YYYY-NNNN from a per-organization/year counter
+ * incremented inside the same transaction. Customer, organization and
+ * lines are frozen snapshots.
+ */
+@Injectable()
+export class InvoicesService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService = new AuditService(prisma),
+    private readonly alerts: AlertsService = new AlertsService(prisma),
+  ) {}
+
+  async list(organizationId: string, status?: InvoiceStatus) {
+    const invoices = await this.prisma.invoice.findMany({
+      where: { organizationId, ...(status ? { status } : {}) },
+      orderBy: { issuedAt: 'desc' },
+      take: 200,
+    });
+    return invoices.map((i) => invoiceView(i as never));
+  }
+
+  private async findInOrg(organizationId: string, id: string) {
+    const invoice = await this.prisma.invoice.findFirst({
+      where: { id, organizationId },
+    });
+    if (!invoice) throw new NotFoundException('Invoice not found.');
+    return invoice;
+  }
+
+  async get(organizationId: string, id: string) {
+    return invoiceView((await this.findInOrg(organizationId, id)) as never);
+  }
+
+  async create(auth: AuthContext, dto: CreateInvoiceDto) {
+    // One retry: a concurrent first-invoice-of-the-year can race the
+    // counter row creation (P2002) or serializable snapshot (P2034).
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await this.createOnce(auth, dto);
+      } catch (error) {
+        const code = (error as { code?: string })?.code;
+        if (attempt === 0 && (isUniqueConstraintError(error) || code === 'P2034')) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new Error('unreachable');
+  }
+
+  private async createOnce(auth: AuthContext, dto: CreateInvoiceDto) {
+    const invoice = await this.prisma.$transaction(
+      async (tx) => {
+        const order = await tx.salesOrder.findFirst({
+          where: { id: dto.orderId, organizationId: auth.organizationId },
+          include: {
+            items: true,
+            customer: {
+              select: { name: true, email: true, phone: true, address: true },
+            },
+          },
+        });
+        if (!order) throw new NotFoundException('Order not found.');
+        if (order.status !== 'CONFIRMED') {
+          throw new BadRequestException(
+            'Only confirmed orders can be invoiced.',
+          );
+        }
+        const active = await tx.invoice.findFirst({
+          where: {
+            organizationId: auth.organizationId,
+            orderId: order.id,
+            status: { not: 'CANCELLED' },
+          },
+          select: { id: true, number: true },
+        });
+        if (active) {
+          throw new ConflictException(
+            `Order already has an active invoice (${active.number}).`,
+          );
+        }
+        const organization = await tx.organization.findUnique({
+          where: { id: auth.organizationId },
+        });
+        if (!organization) {
+          throw new NotFoundException('Organization not found.');
+        }
+        const products = await tx.product.findMany({
+          where: {
+            organizationId: auth.organizationId,
+            id: { in: order.items.map((i) => i.productId) },
+          },
+          select: { id: true, taxRate: true },
+        });
+        const taxRateByProduct = new Map(
+          products.map((p) => [p.id, p.taxRate ?? 20]),
+        );
+
+        let subtotalCents = 0;
+        let tvaCents = 0;
+        const lines = order.items.map((item) => {
+          const taxRate = taxRateByProduct.get(item.productId) ?? 20;
+          const unitCents = Math.round(moneyNumber(item.unitPrice) * 100);
+          const lineHtCents = unitCents * item.quantity;
+          const lineTvaCents = Math.round((lineHtCents * taxRate) / 100);
+          subtotalCents += lineHtCents;
+          tvaCents += lineTvaCents;
+          return {
+            productId: item.productId,
+            productName: item.productName,
+            sku: item.sku,
+            quantity: item.quantity,
+            unitPrice: moneyString(item.unitPrice),
+            taxRate,
+            lineHt: (lineHtCents / 100).toFixed(2),
+            lineTva: (lineTvaCents / 100).toFixed(2),
+            lineTtc: ((lineHtCents + lineTvaCents) / 100).toFixed(2),
+          };
+        });
+
+        const issuedAt = new Date();
+        const dueDate = dto.dueDate
+          ? new Date(dto.dueDate)
+          : new Date(issuedAt.getTime() + 30 * 24 * 60 * 60 * 1000);
+        if (Number.isNaN(dueDate.getTime())) {
+          throw new BadRequestException('dueDate is not a valid date.');
+        }
+
+        const year = issuedAt.getUTCFullYear();
+        const counter = await tx.invoiceCounter.upsert({
+          where: {
+            organizationId_year: {
+              organizationId: auth.organizationId,
+              year,
+            },
+          },
+          create: {
+            organizationId: auth.organizationId,
+            year,
+            lastNumber: 1,
+          },
+          update: { lastNumber: { increment: 1 } },
+        });
+        const number = `FAC-${year}-${String(counter.lastNumber).padStart(4, '0')}`;
+
+        return tx.invoice.create({
+          data: {
+            organizationId: auth.organizationId,
+            orderId: order.id,
+            number,
+            issuedAt,
+            dueDate,
+            status: 'ISSUED',
+            subtotalHt: (subtotalCents / 100).toFixed(2),
+            totalTva: (tvaCents / 100).toFixed(2),
+            totalTtc: ((subtotalCents + tvaCents) / 100).toFixed(2),
+            customerSnapshot: {
+              name: order.customer?.name ?? order.customerName,
+              email: order.customer?.email ?? null,
+              phone: order.customer?.phone ?? null,
+              address: order.customer?.address ?? null,
+            } as never,
+            orgSnapshot: {
+              name: organization.name,
+              legalName: organization.legalName ?? null,
+              ice: organization.ice ?? null,
+              taxId: organization.taxId ?? null,
+              rc: organization.rc ?? null,
+              address: organization.address ?? null,
+              phone: organization.phone ?? null,
+            } as never,
+            lines: lines as never,
+          },
+        });
+      },
+      { isolationLevel: 'Serializable' },
+    );
+    await this.audit.recordFor(auth, auth.organizationId, 'invoice.issue', 'invoice', invoice.id, {
+      number: invoice.number,
+      orderId: dto.orderId,
+      totalTtc: moneyString(invoice.totalTtc),
+    });
+    this.alerts.scheduleEvaluate(auth.organizationId);
+    return invoiceView(invoice as never);
+  }
+
+  /** Mark paid (operational: invoices:create). Idempotent when PAID. */
+  async pay(auth: AuthContext, id: string) {
+    const existing = await this.findInOrg(auth.organizationId, id);
+    if (existing.status === 'PAID') return invoiceView(existing as never);
+    if (existing.status === 'CANCELLED') {
+      throw new BadRequestException('A cancelled invoice cannot be paid.');
+    }
+    const { count } = await this.prisma.invoice.updateMany({
+      where: { id, organizationId: auth.organizationId, status: 'ISSUED' },
+      data: { status: 'PAID', paidAt: new Date() },
+    });
+    if (count === 0) {
+      return invoiceView(
+        (await this.findInOrg(auth.organizationId, id)) as never,
+      );
+    }
+    await this.audit.recordFor(auth, auth.organizationId, 'invoice.pay', 'invoice', id, {
+      number: existing.number,
+    });
+    this.alerts.scheduleEvaluate(auth.organizationId);
+    return this.get(auth.organizationId, id);
+  }
+
+  /** Cancel (invoices:cancel, ADMIN+). Paid invoices are final. */
+  async cancel(auth: AuthContext, id: string) {
+    const existing = await this.findInOrg(auth.organizationId, id);
+    if (existing.status === 'CANCELLED') return invoiceView(existing as never);
+    if (existing.status === 'PAID') {
+      throw new BadRequestException('A paid invoice cannot be cancelled.');
+    }
+    await this.prisma.invoice.updateMany({
+      where: { id, organizationId: auth.organizationId, status: 'ISSUED' },
+      data: { status: 'CANCELLED' },
+    });
+    await this.audit.recordFor(auth, auth.organizationId, 'invoice.cancel', 'invoice', id, {
+      number: existing.number,
+    });
+    this.alerts.scheduleEvaluate(auth.organizationId);
+    return this.get(auth.organizationId, id);
+  }
+
+  async pdf(organizationId: string, id: string, locale: 'fr' | 'en' = 'fr') {
+    const invoice = await this.findInOrg(organizationId, id);
+    const buffer = await generateInvoicePdf(
+      {
+        number: invoice.number,
+        issuedAt: invoice.issuedAt,
+        dueDate: invoice.dueDate,
+        status: invoice.status,
+        subtotalHt: moneyString(invoice.subtotalHt),
+        totalTva: moneyString(invoice.totalTva),
+        totalTtc: moneyString(invoice.totalTtc),
+        customerSnapshot: (invoice.customerSnapshot ?? {}) as Record<
+          string,
+          unknown
+        >,
+        orgSnapshot: (invoice.orgSnapshot ?? {}) as Record<string, unknown>,
+        lines: (invoice.lines ?? []) as Record<string, unknown>[],
+      },
+      locale,
+    );
+    const safeNumber = invoice.number.replace(/[^A-Za-z0-9-]/g, '');
+    return { buffer, filename: `invoice-${safeNumber}.pdf` };
+  }
+}

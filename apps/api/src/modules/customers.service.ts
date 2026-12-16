@@ -1,0 +1,518 @@
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { PrismaService } from '../prisma/prisma.service';
+import { AuditService } from './audit.service';
+import { AuthContext, moneyNumber, moneyString } from './common';
+import {
+  CreateCustomerDto,
+  UpdateCustomerDto,
+  UpdateCustomerNotesDto,
+} from './customers.dto';
+
+const centsOf = (value: unknown) => Math.round(moneyNumber(value) * 100);
+const moneyOfCents = (cents: number) => (cents / 100).toFixed(2);
+
+/** Empty/whitespace notes are stored as null (cleared). */
+function normalizeNotes(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : null;
+}
+
+@Injectable()
+export class CustomersService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService = new AuditService(prisma),
+  ) {}
+
+  /** Attach orderCount / totalSpent (CONFIRMED orders only). */
+  private async withStats<T extends { id: string }>(
+    organizationId: string,
+    customers: T[],
+  ) {
+    if (customers.length === 0) return [];
+    const grouped = await this.prisma.salesOrder.groupBy({
+      by: ['customerId'],
+      where: {
+        organizationId,
+        status: 'CONFIRMED',
+        customerId: { in: customers.map((c) => c.id) },
+      },
+      _count: { _all: true },
+      _sum: { total: true },
+    });
+    const byCustomer = new Map(
+      grouped.map((g) => [
+        g.customerId,
+        { orderCount: g._count._all, totalSpent: moneyNumber(g._sum.total ?? 0) },
+      ]),
+    );
+    return customers.map((customer) => ({
+      ...customer,
+      orderCount: byCustomer.get(customer.id)?.orderCount ?? 0,
+      totalSpent: byCustomer.get(customer.id)?.totalSpent ?? 0,
+    }));
+  }
+
+  async list(organizationId: string, search?: string, includeArchived = false) {
+    const term = search?.trim();
+    const customers = await this.prisma.customer.findMany({
+      where: {
+        organizationId,
+        ...(includeArchived ? {} : { archivedAt: null }),
+        ...(term
+          ? {
+              OR: [
+                { name: { contains: term, mode: 'insensitive' as const } },
+                { email: { contains: term, mode: 'insensitive' as const } },
+                { phone: { contains: term, mode: 'insensitive' as const } },
+              ],
+            }
+          : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    return this.withStats(organizationId, customers);
+  }
+
+  async create(organizationId: string, dto: CreateCustomerDto, auth?: AuthContext) {
+    const customer = await this.prisma.customer.create({
+      data: {
+        organizationId,
+        name: dto.name,
+        email: dto.email ?? null,
+        phone: dto.phone ?? null,
+        address: dto.address ?? null,
+        notes: normalizeNotes(dto.notes),
+      },
+    });
+    await this.audit.recordFor(auth, organizationId, 'customer.create', 'customer', customer.id, {
+      name: customer.name,
+    });
+    return { ...customer, orderCount: 0, totalSpent: 0 };
+  }
+
+  private async findInOrg(organizationId: string, id: string) {
+    const customer = await this.prisma.customer.findFirst({
+      where: { id, organizationId },
+    });
+    if (!customer) throw new NotFoundException('Customer not found.');
+    return customer;
+  }
+
+  async update(organizationId: string, id: string, dto: UpdateCustomerDto, auth?: AuthContext) {
+    await this.findInOrg(organizationId, id);
+    const data: Record<string, unknown> = {};
+    if (dto.name !== undefined) data.name = dto.name;
+    if (dto.email !== undefined) data.email = dto.email;
+    if (dto.phone !== undefined) data.phone = dto.phone;
+    if (dto.address !== undefined) data.address = dto.address;
+    if (dto.notes !== undefined) data.notes = normalizeNotes(dto.notes);
+    const customer = await this.prisma.customer.update({
+      where: { id },
+      data,
+    });
+    await this.audit.recordFor(auth, organizationId, 'customer.update', 'customer', id, {
+      fields: Object.keys(data),
+    });
+    const [withStats] = await this.withStats(organizationId, [customer]);
+    return withStats;
+  }
+
+  /**
+   * Replace the internal notes (MEMBER+, `customers:notes`). The audit
+   * event records only the resulting length, never the content.
+   * Null/empty clears. Cross-tenant ids are 404.
+   */
+  async updateNotes(
+    organizationId: string,
+    id: string,
+    dto: UpdateCustomerNotesDto,
+    auth?: AuthContext,
+  ) {
+    await this.findInOrg(organizationId, id);
+    const notes = normalizeNotes(dto.notes);
+    const customer = await this.prisma.customer.update({
+      where: { id },
+      data: { notes },
+    });
+    await this.audit.recordFor(
+      auth,
+      organizationId,
+      'customer.notes_update',
+      'customer',
+      id,
+      { notesLength: notes?.length ?? 0 },
+    );
+    return {
+      id: customer.id,
+      notes: customer.notes ?? null,
+      updatedAt: customer.updatedAt,
+    };
+  }
+
+  /**
+   * Customer 360: profile + lifetime stats + recent orders/invoices/
+   * returns + a merged timeline. Tenant-scoped; cross-tenant is 404.
+   *
+   * Money definitions (all integer cents, serialised as 2dp strings):
+   * - Order totals are HT (SalesOrder.total). An order's TTC is its
+   *   active (non-CANCELLED) invoice totalTtc when invoiced, else
+   *   computed per line as lineHt + round(lineHt x taxRate%) at the
+   *   product's CURRENT taxRate (the invoice/returns convention) —
+   *   so uninvoiced TTC is an estimate until invoicing freezes it.
+   * - ordersCount / totalSpentHt / totalSpentTtc / first/lastOrderAt /
+   *   averageOrderTtc cover CONFIRMED orders only, gross of returns
+   *   (returnsCreditTtc is reported separately so the UI can net).
+   * - invoicedTtc = ISSUED+PAID invoices, gross of return credits;
+   *   paidTtc = PAID invoices, gross. CANCELLED invoices excluded.
+   * - Return credits are CONFIRMED returns grouped by orderId (the
+   *   returns-service derived-credit convention: a credit applies to
+   *   the order's active invoice even if the return predates it).
+   *   outstandingTtc = sum over ISSUED invoices of
+   *   max(0, totalTtc - credits for that order); excess credit on one
+   *   invoice never offsets another. overdue* is the outstanding
+   *   subset with dueDate < now and remaining > 0 (net of credits,
+   *   unlike the dashboard's gross overdue aggregate).
+   * - returnsCount / returnsCreditTtc cover CONFIRMED returns only.
+   * Lists (max 50 each) and the timeline (max 100) include CANCELLED
+   * rows with their status so history stays visible; stats above
+   * exclude them as documented. Timeline entries are structured,
+   * language-neutral data for the frontend to localise.
+   */
+  async get360(organizationId: string, id: string) {
+    const customer = await this.findInOrg(organizationId, id);
+    const [orders, invoices, returns] = await Promise.all([
+      this.prisma.salesOrder.findMany({
+        where: { organizationId, customerId: id },
+        include: {
+          items: {
+            select: {
+              productId: true,
+              quantity: true,
+              lineTotal: true,
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.invoice.findMany({
+        where: { organizationId, order: { customerId: id } },
+        orderBy: { issuedAt: 'desc' },
+      }),
+      this.prisma.customerReturn.findMany({
+        where: { organizationId, customerId: id },
+        include: {
+          invoice: { select: { id: true, number: true, status: true } },
+        },
+        orderBy: [{ confirmedAt: 'desc' }, { createdAt: 'desc' }],
+      }),
+    ]);
+    const productIds = [
+      ...new Set(orders.flatMap((o) => o.items.map((i) => i.productId))),
+    ];
+    const products =
+      productIds.length > 0
+        ? await this.prisma.product.findMany({
+            where: { organizationId, id: { in: productIds } },
+            select: { id: true, taxRate: true },
+          })
+        : [];
+    const taxRateByProduct = new Map(
+      products.map((p) => [p.id, p.taxRate ?? 20]),
+    );
+
+    // Active invoice per order (invoices are issuedAt-desc, so the
+    // first non-CANCELLED one wins).
+    const activeInvoiceByOrder = new Map<string, (typeof invoices)[number]>();
+    for (const invoice of invoices) {
+      if (invoice.status === 'CANCELLED') continue;
+      if (!activeInvoiceByOrder.has(invoice.orderId)) {
+        activeInvoiceByOrder.set(invoice.orderId, invoice);
+      }
+    }
+    const creditCentsByOrder = new Map<string, number>();
+    for (const ret of returns) {
+      if (ret.status !== 'CONFIRMED') continue;
+      creditCentsByOrder.set(
+        ret.orderId,
+        (creditCentsByOrder.get(ret.orderId) ?? 0) + centsOf(ret.totalTtc),
+      );
+    }
+    const orderTtcCents = (order: (typeof orders)[number]): number => {
+      const invoice = activeInvoiceByOrder.get(order.id);
+      if (invoice) return centsOf(invoice.totalTtc);
+      return order.items.reduce((sum, item) => {
+        const lineHtCents = centsOf(item.lineTotal);
+        const taxRate = taxRateByProduct.get(item.productId) ?? 20;
+        return sum + lineHtCents + Math.round((lineHtCents * taxRate) / 100);
+      }, 0);
+    };
+
+    const confirmedOrders = orders.filter((o) => o.status === 'CONFIRMED');
+    const totalSpentHtCents = confirmedOrders.reduce(
+      (sum, o) => sum + centsOf(o.total),
+      0,
+    );
+    const totalSpentTtcCents = confirmedOrders.reduce(
+      (sum, o) => sum + orderTtcCents(o),
+      0,
+    );
+    const confirmedTimes = confirmedOrders.map((o) =>
+      new Date(o.createdAt).getTime(),
+    );
+
+    let invoicedCents = 0;
+    let paidCents = 0;
+    let outstandingCents = 0;
+    let overdueCents = 0;
+    let overdueCount = 0;
+    const now = Date.now();
+    for (const invoice of invoices) {
+      if (invoice.status === 'CANCELLED') continue;
+      const totalCents = centsOf(invoice.totalTtc);
+      invoicedCents += totalCents;
+      if (invoice.status === 'PAID') {
+        paidCents += totalCents;
+      } else {
+        const remainingCents = Math.max(
+          0,
+          totalCents - (creditCentsByOrder.get(invoice.orderId) ?? 0),
+        );
+        outstandingCents += remainingCents;
+        if (remainingCents > 0 && new Date(invoice.dueDate).getTime() < now) {
+          overdueCents += remainingCents;
+          overdueCount += 1;
+        }
+      }
+    }
+    const confirmedReturns = returns.filter((r) => r.status === 'CONFIRMED');
+    const returnsCreditCents = confirmedReturns.reduce(
+      (sum, r) => sum + centsOf(r.totalTtc),
+      0,
+    );
+
+    const stats = {
+      ordersCount: confirmedOrders.length,
+      totalSpentHt: moneyOfCents(totalSpentHtCents),
+      totalSpentTtc: moneyOfCents(totalSpentTtcCents),
+      invoicedTtc: moneyOfCents(invoicedCents),
+      paidTtc: moneyOfCents(paidCents),
+      outstandingTtc: moneyOfCents(outstandingCents),
+      overdueTtc: moneyOfCents(overdueCents),
+      overdueCount,
+      returnsCount: confirmedReturns.length,
+      returnsCreditTtc: moneyOfCents(returnsCreditCents),
+      firstOrderAt:
+        confirmedTimes.length > 0
+          ? new Date(Math.min(...confirmedTimes))
+          : null,
+      lastOrderAt:
+        confirmedTimes.length > 0
+          ? new Date(Math.max(...confirmedTimes))
+          : null,
+      averageOrderTtc:
+        confirmedOrders.length > 0
+          ? moneyOfCents(
+              Math.round(totalSpentTtcCents / confirmedOrders.length),
+            )
+          : '0.00',
+    };
+
+    const orderViews = orders.slice(0, 50).map((order) => {
+      const invoice = activeInvoiceByOrder.get(order.id);
+      return {
+        id: order.id,
+        // Orders have no number column; reference mirrors the short
+        // id used in stock-movement reasons.
+        reference: String(order.id).slice(0, 8),
+        status: order.status,
+        total: moneyString(order.total),
+        totalHt: moneyString(order.total),
+        totalTtc: moneyOfCents(orderTtcCents(order)),
+        itemsCount: order.items.length,
+        totalQuantity: order.items.reduce((sum, i) => sum + i.quantity, 0),
+        invoiceId: invoice?.id ?? null,
+        invoiceNumber: invoice?.number ?? null,
+        invoiceStatus: invoice?.status ?? null,
+        returnsCreditTtc: moneyOfCents(
+          creditCentsByOrder.get(order.id) ?? 0,
+        ),
+        createdAt: order.createdAt,
+      };
+    });
+
+    const invoiceViews = invoices.slice(0, 50).map((invoice) => {
+      const totalCents = centsOf(invoice.totalTtc);
+      // Credits are shown once, on the active invoice; a CANCELLED
+      // predecessor reports 0 so rows never double-count.
+      const creditCents =
+        invoice.status === 'CANCELLED'
+          ? 0
+          : (creditCentsByOrder.get(invoice.orderId) ?? 0);
+      return {
+        id: invoice.id,
+        number: invoice.number,
+        status: invoice.status,
+        orderId: invoice.orderId,
+        subtotalHt: moneyString(invoice.subtotalHt),
+        totalTva: moneyString(invoice.totalTva),
+        totalTtc: moneyString(invoice.totalTtc),
+        creditTtc: moneyOfCents(creditCents),
+        remainingTtc:
+          invoice.status === 'ISSUED'
+            ? moneyOfCents(Math.max(0, totalCents - creditCents))
+            : '0.00',
+        issuedAt: invoice.issuedAt,
+        dueDate: invoice.dueDate,
+        paidAt: invoice.paidAt ?? null,
+      };
+    });
+
+    const returnViews = returns.slice(0, 50).map((ret) => ({
+      id: ret.id,
+      number: ret.number,
+      status: ret.status,
+      orderId: ret.orderId,
+      invoiceId:
+        activeInvoiceByOrder.get(ret.orderId)?.id ?? ret.invoiceId ?? null,
+      invoiceNumber:
+        activeInvoiceByOrder.get(ret.orderId)?.number ??
+        ret.invoice?.number ??
+        null,
+      reason: ret.reason ?? null,
+      subtotalHt: moneyString(ret.subtotalHt),
+      totalTva: moneyString(ret.totalTva),
+      totalTtc: moneyString(ret.totalTtc),
+      confirmedAt: ret.confirmedAt ?? ret.createdAt,
+      cancelledAt: ret.cancelledAt ?? null,
+      createdAt: ret.createdAt,
+    }));
+
+    type TimelineEvent = {
+      type: 'order' | 'invoice_issued' | 'invoice_paid' | 'return';
+      at: Date;
+      id: string;
+      number: string;
+      amountTtc: string;
+      status: string;
+      orderId: string;
+      invoiceId: string | null;
+      returnId: string | null;
+    };
+    const timeline: TimelineEvent[] = [];
+    for (const order of orders) {
+      timeline.push({
+        type: 'order',
+        at: new Date(order.createdAt),
+        id: order.id,
+        number: String(order.id).slice(0, 8),
+        amountTtc: moneyOfCents(orderTtcCents(order)),
+        status: order.status,
+        orderId: order.id,
+        invoiceId: activeInvoiceByOrder.get(order.id)?.id ?? null,
+        returnId: null,
+      });
+    }
+    for (const invoice of invoices) {
+      timeline.push({
+        type: 'invoice_issued',
+        at: new Date(invoice.issuedAt),
+        id: invoice.id,
+        number: invoice.number,
+        amountTtc: moneyString(invoice.totalTtc),
+        status: invoice.status,
+        orderId: invoice.orderId,
+        invoiceId: invoice.id,
+        returnId: null,
+      });
+      if (invoice.status === 'PAID' && invoice.paidAt) {
+        timeline.push({
+          type: 'invoice_paid',
+          at: new Date(invoice.paidAt),
+          id: invoice.id,
+          number: invoice.number,
+          amountTtc: moneyString(invoice.totalTtc),
+          status: invoice.status,
+          orderId: invoice.orderId,
+          invoiceId: invoice.id,
+          returnId: null,
+        });
+      }
+    }
+    for (const ret of returns) {
+      timeline.push({
+        type: 'return',
+        at: new Date(ret.confirmedAt ?? ret.createdAt),
+        id: ret.id,
+        number: ret.number,
+        amountTtc: moneyString(ret.totalTtc),
+        status: ret.status,
+        orderId: ret.orderId,
+        invoiceId:
+          activeInvoiceByOrder.get(ret.orderId)?.id ?? ret.invoiceId ?? null,
+        returnId: ret.id,
+      });
+    }
+    // Newest first; same-instant ties show later lifecycle steps first.
+    const typeRank: Record<TimelineEvent['type'], number> = {
+      return: 3,
+      invoice_paid: 2,
+      invoice_issued: 1,
+      order: 0,
+    };
+    timeline.sort(
+      (a, b) =>
+        b.at.getTime() - a.at.getTime() || typeRank[b.type] - typeRank[a.type],
+    );
+
+    return {
+      customer: {
+        id: customer.id,
+        name: customer.name,
+        email: customer.email ?? null,
+        phone: customer.phone ?? null,
+        address: customer.address ?? null,
+        notes: customer.notes ?? null,
+        archivedAt: customer.archivedAt ?? null,
+        createdAt: customer.createdAt,
+        updatedAt: customer.updatedAt,
+      },
+      stats,
+      orders: orderViews,
+      invoices: invoiceViews,
+      returns: returnViews,
+      timeline: timeline.slice(0, 100),
+    };
+  }
+
+  /** Soft-archive: order history keeps its customerName snapshot. */
+  async archive(organizationId: string, id: string, auth?: AuthContext) {
+    const existing = await this.findInOrg(organizationId, id);
+    const customer = existing.archivedAt
+      ? existing
+      : await this.prisma.customer.update({
+          where: { id },
+          data: { archivedAt: new Date() },
+        });
+    if (!existing.archivedAt) {
+      await this.audit.recordFor(auth, organizationId, 'customer.archive', 'customer', id);
+    }
+    const [withStats] = await this.withStats(organizationId, [customer]);
+    return withStats;
+  }
+
+  async restore(organizationId: string, id: string, auth?: AuthContext) {
+    const existing = await this.findInOrg(organizationId, id);
+    const customer = existing.archivedAt
+      ? await this.prisma.customer.update({
+          where: { id },
+          data: { archivedAt: null },
+        })
+      : existing;
+    if (existing.archivedAt) {
+      await this.audit.recordFor(auth, organizationId, 'customer.restore', 'customer', id);
+    }
+    const [withStats] = await this.withStats(organizationId, [customer]);
+    return withStats;
+  }
+}
