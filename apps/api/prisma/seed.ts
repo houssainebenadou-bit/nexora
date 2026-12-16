@@ -1,7 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 // Same scrypt format as the API (auth.crypto has no Nest imports, so
 // ts-node can load it directly from the seed).
-import { hashPassword } from '../src/modules/auth.crypto';
+import { hashPassword } from '../src/modules/auth/auth.crypto';
 
 const prisma = new PrismaClient();
 

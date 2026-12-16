@@ -6,7 +6,7 @@ jest.mock('../prisma/prisma.service', () => ({
 }));
 
 import { AppModule } from './app.module';
-import { IS_PUBLIC_KEY, PERMISSIONS_KEY } from './common';
+import { IS_PUBLIC_KEY, PERMISSIONS_KEY } from './common/common';
 import { PrismaService } from '../prisma/prisma.service';
 
 process.env.JWT_SECRET =

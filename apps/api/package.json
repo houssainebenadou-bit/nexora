@@ -1,6 +1,6 @@
 {
   "name": "@nexora/api",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "private": true,
   "scripts": {
     "build": "nest build",
@@ -42,5 +42,9 @@
   },
   "engines": {
     "node": ">=20.9.0"
+  },
+  "overrides": {
+    "deepmerge-ts": "^8.0.2",
+    "effect": "3.22.6"
   }
 }

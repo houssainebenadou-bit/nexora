@@ -1,63 +1,63 @@
 import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { PrismaService } from '../prisma/prisma.service';
-import { AiController } from './ai.controller';
-import { AlertsService } from './alerts.service';
-import { AuditController } from './audit.controller';
-import { AuditService } from './audit.service';
-import { BackupController } from './backup.controller';
-import { BackupService } from './backup.service';
-import { InvoicesController } from './invoices.controller';
-import { InvoicesService } from './invoices.service';
-import { NotificationsController } from './notifications.controller';
-import { PurchasesController } from './purchases.controller';
-import { PurchasesService } from './purchases.service';
-import { ReportsController } from './reports.controller';
-import { CustomerReturnsController } from './returns.controller';
-import { CustomerReturnsService } from './returns.service';
-import { ReportsService } from './reports.service';
-import { StockController } from './stock.controller';
-import { StockService } from './stock.service';
-import { SuppliersController } from './suppliers.controller';
-import { SuppliersService } from './suppliers.service';
-import { WarehousesController } from './warehouses.controller';
-import { WarehousesService } from './warehouses.service';
-import { AiService } from './ai.service';
-import { AuthController } from './auth.controller';
-import { AuthGuard } from './auth.guard';
-import { AuthService } from './auth.service';
-import { AuthRateLimiter } from './auth-rate-limit';
-import { CategoriesController } from './categories.controller';
-import { CategoriesService } from './categories.service';
-import { CustomersController } from './customers.controller';
-import { CustomersService } from './customers.service';
-import { DashboardController } from './dashboard.controller';
+import { AiController } from './ai/ai.controller';
+import { AlertsService } from './alerts/alerts.service';
+import { AuditController } from './audit/audit.controller';
+import { AuditService } from './audit/audit.service';
+import { BackupController } from './backup/backup.controller';
+import { BackupService } from './backup/backup.service';
+import { InvoicesController } from './invoices/invoices.controller';
+import { InvoicesService } from './invoices/invoices.service';
+import { NotificationsController } from './alerts/notifications.controller';
+import { PurchasesController } from './purchases/purchases.controller';
+import { PurchasesService } from './purchases/purchases.service';
+import { ReportsController } from './reports/reports.controller';
+import { CustomerReturnsController } from './returns/returns.controller';
+import { CustomerReturnsService } from './returns/returns.service';
+import { ReportsService } from './reports/reports.service';
+import { StockController } from './stock/stock.controller';
+import { StockService } from './stock/stock.service';
+import { SuppliersController } from './suppliers/suppliers.controller';
+import { SuppliersService } from './suppliers/suppliers.service';
+import { WarehousesController } from './warehouses/warehouses.controller';
+import { WarehousesService } from './warehouses/warehouses.service';
+import { AiService } from './ai/ai.service';
+import { AuthController } from './auth/auth.controller';
+import { AuthGuard } from './auth/auth.guard';
+import { AuthService } from './auth/auth.service';
+import { AuthRateLimiter } from './auth/auth-rate-limit';
+import { CategoriesController } from './categories/categories.controller';
+import { CategoriesService } from './categories/categories.service';
+import { CustomersController } from './customers/customers.controller';
+import { CustomersService } from './customers/customers.service';
+import { DashboardController } from './dashboard/dashboard.controller';
 import {
   DeliveryNotesController,
   OrderDeliveryNoteController,
-} from './delivery-notes.controller';
-import { DeliveryNotesService } from './delivery-notes.service';
-import { ExpensesController, TreasuryController } from './expenses.controller';
-import { ExpensesService } from './expenses.service';
-import { DashboardService } from './dashboard.service';
-import { HealthController } from './health.controller';
+} from './delivery-notes/delivery-notes.controller';
+import { DeliveryNotesService } from './delivery-notes/delivery-notes.service';
+import { ExpensesController, TreasuryController } from './expenses/expenses.controller';
+import { ExpensesService } from './expenses/expenses.service';
+import { DashboardService } from './dashboard/dashboard.service';
+import { HealthController } from './health/health.controller';
 import {
   MembersController,
   OrganizationController,
   OrganizationSettingsController,
-} from './members.controller';
-import { MembersService, OrganizationService } from './members.service';
-import { OrdersController } from './orders.controller';
-import { OrdersService } from './orders.service';
-import { ProductsController } from './products.controller';
-import { ProductsService } from './products.service';
-import { MailerService } from './mailer';
-import { AccountController } from './account.controller';
-import { AccountService } from './account.service';
-import { HrController } from './hr.controller';
-import { HrService } from './hr.service';
-import { PromosController } from './promos.controller';
-import { PromosService } from './promos.service';
+} from './members/members.controller';
+import { MembersService, OrganizationService } from './members/members.service';
+import { OrdersController } from './orders/orders.controller';
+import { OrdersService } from './orders/orders.service';
+import { ProductsController } from './products/products.controller';
+import { ProductsService } from './products/products.service';
+import { MailerService } from './common/mailer';
+import { AccountController } from './account/account.controller';
+import { AccountService } from './account/account.service';
+import { HrController } from './hr/hr.controller';
+import { HrService } from './hr/hr.service';
+import { PromosController } from './promos/promos.controller';
+import { PromosService } from './promos/promos.service';
 
 @Module({
   controllers: [

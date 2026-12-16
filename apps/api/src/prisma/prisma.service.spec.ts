@@ -59,6 +59,19 @@ describe('PrismaService.withOrganization', () => {
     expect(calls[0].strings.join('')).not.toContain('org_123');
   });
 
+  it('forwards isolationLevel/timeout options to the transaction', async () => {
+    const { service, $transaction } = makeService();
+    await service.withOrganization('org_1', async () => 'ok', {
+      isolationLevel: 'Serializable' as never,
+      timeout: 55_000,
+    });
+    expect($transaction).toHaveBeenCalledWith(expect.any(Function), {
+      maxWait: 10_000,
+      timeout: 55_000,
+      isolationLevel: 'Serializable',
+    });
+  });
+
   it('rejects an empty organization id without opening a transaction', async () => {
     const { service, $transaction } = makeService();
     await expect(
