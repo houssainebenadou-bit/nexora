@@ -411,6 +411,22 @@ NEXORA is a solid foundation, not a finished ERP:
 - `docs/GITHUB.md` — repository metadata, pre-publish checklist and the
   v0.5.0 release-notes draft.
 
+## Construction and role of AI
+
+NEXORA was developed with substantial AI assistance. The project owner
+defines the product direction, chooses and approves features, tests the
+deployed demo, and makes the release and deployment decisions. AI tools
+generated and refactored much of the code; changes are checked with the
+automated test suites and manual verification described above before a
+release is published. This repository should therefore be read as an
+AI-assisted build directed and validated by its owner, not as code written
+entirely by hand.
+
+Payroll figures are an LF2025-style approximation (see Honest limits):
+they are not validated by a payroll expert or accountant, and no official
+source text is reproduced in this repository. Verify against current
+official texts before any real use.
+
 ## License
 
 [MIT](LICENSE) © 2026 El Houssaine Benadou.
